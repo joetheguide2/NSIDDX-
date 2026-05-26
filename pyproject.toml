@@ -1,0 +1,14 @@
+[project]
+name = "cli-ddx-tool"
+version = "1.0.0"
+description = "Standalone CLI for clinical differential diagnosis with rare disease scanning"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx",
+    "sentence-transformers",
+    "faiss-cpu",
+    "pandas",
+    "pyarrow",
+    "numpy",
+    "langchain-community>=0.4.2",
+]
