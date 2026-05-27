@@ -1,0 +1,87 @@
+import io
+import urllib.request
+import pandas as pd
+
+
+def fetch_and_build_hpo_dataset():
+    # Standard browser header to prevent programmatic request blocks by the firewall
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+    print("Step 1: Downloading and parsing hp.obo for symptom names...")
+    obo_url = "http://purl.obolibrary.org/obo/hp.obo"
+
+    req_obo = urllib.request.Request(obo_url, headers=headers)
+    with urllib.request.urlopen(req_obo) as response:
+        content = response.read().decode("utf-8")
+
+    current_id = None
+    hpo_names = {}
+    for line in content.splitlines():
+        if line.startswith("[Term]"):
+            current_id = None
+        elif line.startswith("id: HP:"):
+            current_id = line.split("id: ")[1].strip()
+        elif line.startswith("name: ") and current_id:
+            hpo_names[current_id] = line.split("name: ")[1].strip()
+
+    print("Step 2: Downloading phenotype.hpoa disease-symptom annotations...")
+    # CORRECT ENDPOINT: Using the direct PURL data pipeline link
+    hpoa_url = "http://purl.obolibrary.org/obo/hp/hpoa/phenotype.hpoa"
+
+    req_hpoa = urllib.request.Request(hpoa_url, headers=headers)
+    with urllib.request.urlopen(req_hpoa) as response:
+        hpoa_content = response.read().decode("utf-8")
+
+    # Clean the documentation comment headers that begin with '#'
+    clean_lines = [
+        line for line in hpoa_content.splitlines() if not line.startswith("#")
+    ]
+    csv_data = "\n".join(clean_lines)
+
+    # Load file contents into memory safely
+    df = pd.read_csv(io.StringIO(csv_data), sep="\t")
+
+    # Filter to look at Phenotypic abnormalities exclusively ('P' aspect)
+    df = df[df["Aspect"] == "P"]
+
+    print("Step 3: Compiling dataset structures...")
+
+    # --- 1. COMPILE ALL UNIQUE SYMPTOMS ---
+    unique_symptom_ids = df["HPO_ID"].unique()
+    all_symptoms = [
+        {"hpo_id": sid, "symptom_name": hpo_names.get(sid, "Unknown Label")}
+        for sid in unique_symptom_ids
+    ]
+
+    # --- 2. COMPILE ALL UNIQUE DISEASES ---
+    unique_diseases = (
+        df[["DatabaseId", "DB_Name"]].drop_duplicates().to_dict(orient="records")
+    )
+    all_diseases = [f"{d['DatabaseId']} | {d['DB_Name']}" for d in unique_diseases]
+
+    # --- 3. BUILD ANNOTATION DIRECTORY ---
+    disease_dict = {}
+    records = df.to_dict(orient="records")
+
+    for row in records:
+        disease_key = f"{row['DatabaseId']} | {row['DB_Name']}"
+        hpo_id = row["HPO_ID"]
+        symptom_name = hpo_names.get(hpo_id, "Unknown Label")
+        qualifier = str(row["Qualifier"]).strip().upper()
+
+        symptom_entry = {"hpo_id": hpo_id, "symptom_name": symptom_name}
+
+        if disease_key not in disease_dict:
+            disease_dict[disease_key] = {"present": [], "absent": []}
+
+        if qualifier == "NOT":
+            disease_dict[disease_key]["absent"].append(symptom_entry)
+        else:
+            disease_dict[disease_key]["present"].append(symptom_entry)
+
+    print("Success! Dataset generated cleanly.")
+    return all_symptoms, all_diseases, disease_dict
+
+
+if __name__ == "__main__":
+    all_symptoms, all_diseases, disease_dict = fetch_and_build_hpo_dataset()
