@@ -167,101 +167,188 @@ def score_ddx_diseases(
     (typically parsed from the LLM DDx output), resolve each disease
     to its HPO profile and score it.
 
-    kg_disease_symptoms: optional dict of {disease_name_lower: set of kg symptom strings}
-                         passed in from scanner.py's disease_symptoms index.
-                         If None or a disease isn't found, kg_score defaults to 0.
-
-    hpo_weight + kg_weight should sum to 1.0.
-    HPO weight is higher because HPO profiles are curated and ID-matched.
-    KG weight is supplementary — presence-only, string-bridged.
+    This uses the Adjacency Matrix Multiplication approach:
+      S = V_p * A
+    where:
+      - V_p is the patient symptom vector (1 for present, -1 for absent, 0 otherwise)
+      - A is the disease adjacency matrix (1 for expected present, -1 for expected absent, 0 otherwise)
+      - S is the resulting disease scoring vector
 
     Returns list of DiseaseScore sorted by combined_score descending.
     """
     from hpo_loader import hpo
+    import numpy as np
 
-    results = []
-
+    # 1. Resolve diseases and collect profiles
+    resolved_diseases = []
     for name in disease_name_list:
-        # Resolve disease name to HPO disease ID
         disease_id = hpo.resolve_disease(name)
-
-        # --- HPO scoring ---
         if disease_id:
-            hpo_result   = compute_hybrid_score(symptoms.present, disease_id)
-            hpo_score    = hpo_result["score"]
-            inclusion    = hpo_result["inclusion"]
-            jaccard      = hpo_result["jaccard"]
-            matched_ids  = set(hpo_result["intersection_ids"])
-            matched_names = hpo_result["intersection_names"]
-            d_name       = hpo.disease_name(disease_id)
-            source       = "hpo"
-
-            # Contradiction check: patient explicitly denies symptoms
-            # that are in the disease's present list — weakens confidence
-            disease_present = hpo.disease_present_ids(disease_id)
-            contradicted_ids = symptoms.absent & disease_present
-            contradicted_names = [hpo.symptom_name(h) for h in contradicted_ids]
-
-            # Absent symptoms from HPO profile that patient also denies
-            # (these SUPPORT the diagnosis — HPO says they're absent, patient confirms)
-            disease_absent = hpo.disease_absent_ids(disease_id)
-            # Supporting absences = patient absent ∩ disease absent
-            # (not used in score, but useful for FOL)
-            supporting_absent = symptoms.absent & disease_absent
-
-            # FOL: use matched present symptoms + supporting absent symptoms
-            fol = compile_fol_string(
-                present_hpo_ids = matched_ids,
-                absent_hpo_ids  = supporting_absent,
-                disease_name    = d_name,
-            )
-
-            # Askable symptoms
-            askable = hpo.askable_symptoms(
-                disease_id,
-                confirmed_hpo_ids=symptoms.present | symptoms.absent,
-            )
+            d_name = hpo.disease_name(disease_id)
+            d_present = hpo.disease_present_ids(disease_id)
+            d_absent = hpo.disease_absent_ids(disease_id)
+            resolved_diseases.append({
+                "query_name": name,
+                "disease_id": disease_id,
+                "disease_name": d_name,
+                "present_ids": d_present,
+                "absent_ids": d_absent,
+                "in_hpo": True
+            })
         else:
-            # Disease not in HPO — no HPO scoring possible
-            hpo_score    = 0.0
-            inclusion    = 0.0
-            jaccard      = 0.0
-            matched_names = []
-            contradicted_names = []
-            d_name       = name
-            disease_id   = ""
-            source       = "kg_only"
-            fol          = f"[ ∅ ] ⇒ {name}"
-            askable      = []
+            resolved_diseases.append({
+                "query_name": name,
+                "disease_id": "",
+                "disease_name": name,
+                "present_ids": set(),
+                "absent_ids": set(),
+                "in_hpo": False
+            })
 
-        # --- KG scoring ---
-        kg_score = 0.0
-        if kg_disease_symptoms:
-            kg_syms = kg_disease_symptoms.get(name.lower(), set())
-            if kg_syms:
-                kg_result = compute_kg_score(symptoms.present, kg_syms)
-                kg_score  = kg_result["score"]
-                if source == "hpo":
-                    source = "both"
-                else:
-                    source = "kg_only"
+    # 2. Build Symptom Universe (all unique HPO IDs involved)
+    symptom_universe_set = set(symptoms.present) | set(symptoms.absent)
+    for rd in resolved_diseases:
+        symptom_universe_set.update(rd["present_ids"])
+        symptom_universe_set.update(rd["absent_ids"])
+    
+    # Include symptoms from PrimeKG if available
+    kg_disease_symptom_ids = {}
+    if kg_disease_symptoms:
+        for rd in resolved_diseases:
+            kg_syms_raw = kg_disease_symptoms.get(rd["query_name"].lower(), set())
+            if kg_syms_raw:
+                kg_sids = hpo.kg_symptoms_to_ids(list(kg_syms_raw))
+                kg_disease_symptom_ids[rd["query_name"].lower()] = kg_sids
+                symptom_universe_set.update(kg_sids)
+
+    symptom_universe = sorted(list(symptom_universe_set))
+    symptom_to_idx = {sid: i for i, sid in enumerate(symptom_universe)}
+
+    N = len(symptom_universe)
+    M = len(resolved_diseases)
+
+    if N == 0 or M == 0:
+        return []
+
+    # 3. Build Patient Vector V_p (1 for present, -1 for absent, 0 otherwise)
+    V_p = np.zeros(N)
+    for sid in symptoms.present:
+        if sid in symptom_to_idx:
+            V_p[symptom_to_idx[sid]] = 1.0
+    for sid in symptoms.absent:
+        if sid in symptom_to_idx:
+            V_p[symptom_to_idx[sid]] = -1.0
+
+    # 4. Build Adjacency Matrix for HPO (A_HPO)
+    A_HPO = np.zeros((N, M))
+    for j, rd in enumerate(resolved_diseases):
+        if rd["in_hpo"]:
+            for sid in rd["present_ids"]:
+                A_HPO[symptom_to_idx[sid], j] = 1.0
+            for sid in rd["absent_ids"]:
+                A_HPO[symptom_to_idx[sid], j] = -1.0
+
+    # 5. Build Adjacency Matrix for KG (A_KG)
+    A_KG = np.zeros((N, M))
+    for j, rd in enumerate(resolved_diseases):
+        kg_sids = kg_disease_symptom_ids.get(rd["query_name"].lower(), set()) if kg_disease_symptom_ids else set()
+        for sid in kg_sids:
+            A_KG[symptom_to_idx[sid], j] = 1.0
+
+    # 6. Compute Scores: S = V_p * A
+    S_HPO = np.dot(V_p, A_HPO)
+    S_KG = np.dot(V_p, A_KG)
+
+    # 7. Package results
+    results = []
+    for j, rd in enumerate(resolved_diseases):
+        disease_id = rd["disease_id"]
+        d_name = rd["disease_name"]
+
+        # Calculate normalization factors
+        hpo_profile_size = len(rd["present_ids"]) + len(rd["absent_ids"])
+        kg_sids = kg_disease_symptom_ids.get(rd["query_name"].lower(), set())
+        kg_profile_size = len(kg_sids)
+
+        # Raw scores
+        raw_hpo_score = S_HPO[j]
+        raw_kg_score = S_KG[j]
+
+        # Normalized scores (bound to [-1, 1])
+        hpo_score_norm = round(raw_hpo_score / max(1, hpo_profile_size), 4) if rd["in_hpo"] else 0.0
+        kg_score_norm = round(raw_kg_score / max(1, kg_profile_size), 4) if kg_profile_size > 0 else 0.0
+
+        # Source indicator
+        if rd["in_hpo"] and kg_profile_size > 0:
+            source = "both"
+        elif rd["in_hpo"]:
+            source = "hpo"
+        elif kg_profile_size > 0:
+            source = "kg_only"
+        else:
+            source = "none"
 
         # Combined score
-        combined = round(hpo_weight * hpo_score + kg_weight * kg_score, 4)
+        combined = round(hpo_weight * hpo_score_norm + kg_weight * kg_score_norm, 4)
+
+        # Matched and Contradicted symptoms
+        matched_names = []
+        contradicted_names = []
+        supporting_absent_ids = set()
+        matched_present_ids = set()
+
+        for i, sid in enumerate(symptom_universe):
+            v_val = V_p[i]
+            # HPO matching/contradictions
+            if rd["in_hpo"]:
+                a_val = A_HPO[i, j]
+                if a_val != 0:
+                    prod = v_val * a_val
+                    if prod > 0:
+                        # Match!
+                        if v_val == 1:
+                            matched_names.append(hpo.symptom_name(sid))
+                            matched_present_ids.add(sid)
+                        elif v_val == -1:
+                            supporting_absent_ids.add(sid)
+                    elif prod < 0:
+                        # Contradiction!
+                        contradicted_names.append(hpo.symptom_name(sid))
+            
+            # KG matching (if not in HPO, or in addition)
+            if not rd["in_hpo"] and kg_profile_size > 0:
+                a_val = A_KG[i, j]
+                if a_val != 0:
+                    prod = v_val * a_val
+                    if prod > 0 and v_val == 1:
+                        matched_names.append(hpo.symptom_name(sid))
+                    elif prod < 0:
+                        contradicted_names.append(hpo.symptom_name(sid))
+
+        # FOL Compiler
+        if rd["in_hpo"]:
+            fol = compile_fol_string(matched_present_ids, supporting_absent_ids, d_name)
+            askable = hpo.askable_symptoms(
+                disease_id,
+                confirmed_hpo_ids=symptoms.present | symptoms.absent
+            )
+        else:
+            fol = f"[ ∅ ] ⇒ {d_name}"
+            askable = []
 
         results.append(DiseaseScore(
-            disease_id        = disease_id,
-            disease_name      = d_name,
-            hpo_score         = hpo_score,
-            kg_score          = kg_score,
-            combined_score    = combined,
-            inclusion         = inclusion,
-            jaccard           = jaccard,
-            matched_symptoms  = matched_names,
-            contradicted      = contradicted_names,
-            fol_string        = fol,
-            askable           = askable,
-            source            = source,
+            disease_id=disease_id,
+            disease_name=d_name,
+            hpo_score=hpo_score_norm,
+            kg_score=kg_score_norm,
+            combined_score=combined,
+            inclusion=0.0,
+            jaccard=0.0,
+            matched_symptoms=sorted(list(set(matched_names))),
+            contradicted=sorted(list(set(contradicted_names))),
+            fol_string=fol,
+            askable=askable,
+            source=source
         ))
 
     results.sort(key=lambda x: x.combined_score, reverse=True)

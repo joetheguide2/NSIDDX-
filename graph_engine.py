@@ -22,11 +22,23 @@ class ClinicalGraphEngine:
                     self.id_to_symptom = json.load(f)
                 with open(base_path / "id_to_disease.json", "r") as f:
                     self.id_to_disease = json.load(f)
-                return
+                break
+        else:
+            self.id_to_symptom = {}
+            self.id_to_disease = {}
 
-        # Safe defaults if directories are restructured
-        self.id_to_symptom = {}
-        self.id_to_disease = {}
+        # Load kg.feather dynamically for edge weighting
+        self.primekg_df = None
+        for path in [Path("kg.feather"), HERE / "kg.feather", HERE.parent / "kg.feather"]:
+            if path.exists():
+                try:
+                    import pandas as pd
+                    print(f"[GraphEngine: Loading binary dataset from {path.resolve()}...]")
+                    self.primekg_df = pd.read_feather(path)
+                    print(f"[GraphEngine: Successfully loaded {len(self.primekg_df)} knowledge edges]")
+                    break
+                except Exception as e:
+                    print(f"[Warning: GraphEngine failed loading feather data at {path}: {e}]")
 
     def generate_mermaid(self, extracted_payload: dict, candidate_ddx: list) -> str:
         """
@@ -34,6 +46,7 @@ class ClinicalGraphEngine:
         outputs standard Mermaid markdown code blocks, and compiles a Matplotlib render pass.
         """
         G = nx.DiGraph()
+        self.G = G
         safe_id = lambda r_id: r_id.replace(":", "_").replace("-", "_")
 
         color_map = {}
@@ -78,13 +91,51 @@ class ClinicalGraphEngine:
                 G.add_edge(edge["source"], edge["target"], label=edge["relation"])
 
         # 5. Connect active candidate differential options to symptoms they explain
+        # Pre-build PrimeKG lookup structures for fast O(1) query matching inside rendering loops
+        if not hasattr(self, "_kg_lookup_built") or not self._kg_lookup_built:
+            if self.primekg_df is not None:
+                import pandas as pd
+                print("[GraphEngine] Pre-indexing PrimeKG edges for fast weighting...")
+                pheno_df = self.primekg_df[self.primekg_df["relation"] == "disease_phenotype_positive"]
+                
+                self._disease_symptom_edges = set()
+                for _, row in pheno_df.iterrows():
+                    d_name_kg = str(row["x_name"]).strip().lower()
+                    y_id = str(row["y_id"]).strip()
+                    self._disease_symptom_edges.add((d_name_kg, y_id))
+                
+                self._symptom_disease_counts = pheno_df["y_id"].value_counts().to_dict()
+                self._total_diseases_in_kg = pheno_df["x_id"].nunique()
+                self._kg_lookup_built = True
+
         for d_id in candidate_ddx:
             d_name = self.id_to_disease.get(d_id, f"Disease {d_id}")
             G.add_node(d_id, name=d_name, type="ddx_candidate")
             color_map[d_id] = "#4caf50"
             labels[d_id] = d_name
+            d_name_lower = d_name.lower().strip()
+            
             for s in extracted_payload.get("presenting_symptoms", {}).get("present", []):
-                G.add_edge(d_id, s["id"], label="explains")
+                s_id = s["id"]
+                s_id_clean = str(int(s_id[3:])) if s_id.startswith("HP:") else s_id
+                
+                # Check if edge exists in PrimeKG
+                edge_exists = False
+                if hasattr(self, "_disease_symptom_edges"):
+                    edge_exists = (d_name_lower, s_id_clean) in self._disease_symptom_edges
+                
+                if edge_exists:
+                    # Pull weight based on statistical prevalence/likelihood ratio
+                    symptom_count = self._symptom_disease_counts.get(s_id_clean, 1)
+                    import math
+                    # Use log10 for smooth scaling of weight, e.g. min 1.0, max 5.0
+                    weight = round(math.log10(self._total_diseases_in_kg / symptom_count) + 1.0, 3)
+                    lbl = f"explains\n(w={weight})"
+                else:
+                    weight = 0.1
+                    lbl = "explains\n(w=0.1)"
+                
+                G.add_edge(d_id, s["id"], label=lbl, weight=weight)
 
         # --- PART A: MERMAID OUTPUT COMPILATION USING HEX ESCAPED BACKTICKS ---
         mm_lines = ["\x60\x60\x60mermaid", "graph TD", '    Patient(("PATIENT CENTRIC NODE"))']

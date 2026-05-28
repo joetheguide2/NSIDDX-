@@ -238,7 +238,7 @@ if not hasattr(state, 'active_payload') or state.active_payload is None:
     }
 
 def cmd_extract_graph(args):
-    """Executes structural extraction using MedSpacy while maintaining backwards-compatible HPO IDs."""
+    """Executes structural extraction using MedSpacy while maintaining backwards-compatible HPO IDs and display names."""
     transcript = "\n".join([f"{m['role']}: {m['content']}" for m in state.chat_history])
     if not transcript.strip():
         print("Chat transcript is empty. Please talk to the assistant first.")
@@ -256,13 +256,25 @@ def cmd_extract_graph(args):
         # Syncing variables directly with your existing symbolic engine's expected variables
         state.patient_hpo_ids = {s["id"] for s in state.active_payload["presenting_symptoms"]["present"]}
         state.absent_hpo_ids = {s["id"] for s in state.active_payload["presenting_symptoms"]["absent"]}
+        state.patient_symptoms = [s["name"] for s in state.active_payload["presenting_symptoms"]["present"]]
+        state.absent_symptoms = [s["name"] for s in state.active_payload["presenting_symptoms"]["absent"]]
 
         print("\n--- EXTRACTED MAPPED ENTITIES ---")
         print(f"Present Phenotypes: {len(state.patient_hpo_ids)}")
         print(f"Absent Phenotypes: {len(state.absent_hpo_ids)}")
         print(f"Family Records Found: {len(state.active_payload['family_history'])}")
+
+        print(f"\nPresent symptoms ({len(state.patient_hpo_ids)} total HPO IDs):")
+        for s in sorted(state.active_payload["presenting_symptoms"]["present"], key=lambda x: x["name"]):
+            print(f"  {s['id']}  {s['name']}")
+
+        print(f"\nAbsent symptoms ({len(state.absent_hpo_ids)} total HPO IDs):")
+        for s in sorted(state.active_payload["presenting_symptoms"]["absent"], key=lambda x: x["name"]):
+            print(f"  {s['id']}  ¬{s['name']}")
+
     except Exception as e:
         print(f"Extraction failed: {e}")
+        import traceback; traceback.print_exc()
 
 def cmd_graph(args):
     """Generates and displays the topological relationship map in Mermaid format."""
@@ -347,47 +359,8 @@ def cmd_ddx():
         print(f"Error: {e}")
 
 
-def cmd_extract_symptoms():
-    print("\n[Extracting symptoms with MedSpacy + HPO resolution...]", flush=True)
-    text = state.chat_summary or state.conversation_text()
-    if not text.strip():
-        print("No text to extract symptoms from.")
-        return
-    try:
-        from symptom_extractor import extractor, cache_symptom
-        present, absent = extractor.extract(text)
+# cmd_extract_symptoms is deprecated. /extract_symptoms is now routed directly to cmd_extract_graph.
 
-        # Update state — merge with existing, dedup by HPO ID
-        existing_p = {h for h in state.patient_hpo_ids}
-        existing_a = {h for h in state.absent_hpo_ids}
-
-        new_present = [e for e in present if e["hpo_id"] not in existing_p]
-        new_absent  = [e for e in absent  if e["hpo_id"] not in existing_a]
-
-        state.patient_hpo_ids.update(e["hpo_id"] for e in present)
-        state.absent_hpo_ids.update(e["hpo_id"]  for e in absent)
-        state.patient_symptoms = list({e["hpo_name"] for e in present} |
-                                       set(state.patient_symptoms))
-        state.absent_symptoms  = list({e["hpo_name"] for e in absent} |
-                                       set(state.absent_symptoms))
-
-        print(f"\nPresent symptoms ({len(state.patient_hpo_ids)} total HPO IDs):")
-        for e in sorted(present, key=lambda x: x["hpo_name"]):
-            marker = " [NEW]" if e["hpo_id"] not in existing_p else ""
-            print(f"  {e['hpo_id']}  {e['hpo_name']:<40} (from: '{e['text']}'){marker}")
-
-        print(f"\nAbsent symptoms ({len(state.absent_hpo_ids)} total HPO IDs):")
-        for e in sorted(absent, key=lambda x: x["hpo_name"]):
-            marker = " [NEW]" if e["hpo_id"] not in existing_a else ""
-            print(f"  {e['hpo_id']}  ¬{e['hpo_name']:<39} (from: '{e['text']}'){marker}")
-
-        if not present and not absent:
-            print("  No symptoms resolved to HPO IDs.")
-            print("  Tip: run /summarise_chat first to get cleaner text for extraction.")
-
-    except Exception as e:
-        print(f"Extraction failed: {e}")
-        import traceback; traceback.print_exc()
 def cmd_score(args):
     # Direct access to the state variable holding the DDx output text
     if not hasattr(state, 'ddx') or not state.ddx:
@@ -761,7 +734,7 @@ COMMANDS = {
     "/summarise_chat":        lambda a: cmd_summarise_chat(),
     "/clinical_note":         lambda a: cmd_clinical_note(),
     "/ddx":                   lambda a: cmd_ddx(),
-    "/extract_symptoms":      lambda a: cmd_extract_symptoms(),
+    "/extract_symptoms":      lambda a: cmd_extract_graph(a),
     "/score":                 lambda a: cmd_score(a),
     "/fol":                   lambda a: cmd_fol(a),
     "/ask":                   lambda a: cmd_ask(),
@@ -774,15 +747,8 @@ COMMANDS = {
                                          print("Chat history cleared.")),
     "/exit":                  lambda a: sys.exit(0),
     "/quit":                  lambda a: sys.exit(0),
-    "/extract_graph": lambda a: cmd_extract_graph(a),
-    "/graph":         lambda a: cmd_graph(a),
-    "/check":         lambda a: cmd_check(a),
-    "/patient":       lambda a: cmd_patient(a),
-    "/emergency":     lambda a: cmd_emergency(a),
-    "/clear":         lambda a: (state.chat_history.clear(),
-                                 print("Chat history cleared.")),
-    "/exit":          lambda a: sys.exit(0),
-    "/quit":          lambda a: sys.exit(0),
+    "/extract_graph":         lambda a: cmd_extract_graph(a),
+    "/graph":                 lambda a: cmd_graph(a),
 }
 
 
