@@ -97,7 +97,22 @@ Include at least 4 entries.
 Never recommend treatments or tests.
 """)
 
+STRUCTURE_SUMMARIZE_PROMPT = """You are an advanced clinical translation engine.
+Process the chat transcript and output EXACTLY this format, each symptom should be in a new line with the prefix Presence of or absense of, similarly for all other fields, new symptom means new line:
 
+### Presenting Symptoms
+Presence of: <symptom name>
+Denies: <symptom name>
+
+### Past Medical History
+Presence of: <disease name>
+Denies: <disease name>
+
+### Family History
+<Relative> -> Presence of: <disease name>
+<Relative> -> Denies: <disease name>
+
+Do not include any greeting or conversational filler text."""
 # ---------------------------------------------------------------------------
 # State
 # ---------------------------------------------------------------------------
@@ -211,7 +226,59 @@ def show_help():
       /emergency <description>     Emergency protocol
       /exit                        Exit
     """))
+from symptom_extractor import advanced_extractor
+from graph_engine import graph_engine
 
+# Initialize an active payload placeholder dictionary inside your App state if not already present
+if not hasattr(state, 'active_payload') or state.active_payload is None:
+    state.active_payload = {
+        "presenting_symptoms": {"present": [], "absent": []},
+        "past_medical_history": {"present": [], "absent": []},
+        "family_history": []
+    }
+
+def cmd_extract_graph(args):
+    """Executes structural extraction using MedSpacy while maintaining backwards-compatible HPO IDs."""
+    transcript = "\n".join([f"{m['role']}: {m['content']}" for m in state.chat_history])
+    if not transcript.strip():
+        print("Chat transcript is empty. Please talk to the assistant first.")
+        return
+
+    print("\n[Running advanced clinical structured summary...]")
+    try:
+        structured_markdown = chat([
+            {"role": "system", "content": STRUCTURE_SUMMARIZE_PROMPT},
+            {"role": "user", "content": f"Analyze this conversation history:\n{transcript}"}
+        ])
+
+        state.active_payload = advanced_extractor.extract_clinical_payload(structured_markdown)
+
+        # Syncing variables directly with your existing symbolic engine's expected variables
+        state.patient_hpo_ids = {s["id"] for s in state.active_payload["presenting_symptoms"]["present"]}
+        state.absent_hpo_ids = {s["id"] for s in state.active_payload["presenting_symptoms"]["absent"]}
+
+        print("\n--- EXTRACTED MAPPED ENTITIES ---")
+        print(f"Present Phenotypes: {len(state.patient_hpo_ids)}")
+        print(f"Absent Phenotypes: {len(state.absent_hpo_ids)}")
+        print(f"Family Records Found: {len(state.active_payload['family_history'])}")
+    except Exception as e:
+        print(f"Extraction failed: {e}")
+
+def cmd_graph(args):
+    """Generates and displays the topological relationship map in Mermaid format."""
+    if not state.patient_hpo_ids and not state.active_payload["family_history"]:
+        print("No active clinical data available. Run /extract_graph first.")
+        return
+
+    # Attempt to retrieve top active candidate IDs from your engine's score calculation history
+    candidates = []
+    if hasattr(state, 'symbolic_scores') and state.symbolic_scores:
+        # Pull up to top 5 scoring candidates
+        candidates = [ds.disease_id for ds in state.symbolic_scores[:5] if hasattr(ds, 'disease_id')]
+
+    chart = graph_engine.generate_mermaid(state.active_payload, candidates)
+    print("\n--- MERMAID CLINICAL KNOWLEDGE GRAPH ---")
+    print(chart)
 
 def cmd_summarise_chat():
     print("\n[Generating chat summary...]", flush=True)
@@ -226,7 +293,7 @@ def cmd_summarise_chat():
             "key positive findings, and key negative findings (symptoms explicitly denied). "
             "Preserve negation language exactly — write 'Patient denies X' not just omitting X.",
             conv,
-            max_tokens=1024,
+            max_tokens=8192,
             temperature=0.3,
         )
         state.chat_summary = summary
@@ -247,7 +314,7 @@ def cmd_clinical_note():
             "in SOAP format. In the Subjective section, explicitly list both present symptoms "
             "and denied/absent symptoms. Use 'Denies:' as a subsection header for absent symptoms.",
             conv,
-            max_tokens=1536,
+            max_tokens=8192,
             temperature=0.3,
         )
         state.clinical_note = note
@@ -321,65 +388,105 @@ def cmd_extract_symptoms():
     except Exception as e:
         print(f"Extraction failed: {e}")
         import traceback; traceback.print_exc()
-
-
-def cmd_score():
-    print("\n[Running symbolic scoring on DDx diseases...]", flush=True)
-    if not state.ddx.strip():
-        print("No DDx available. Run /ddx first.")
+def cmd_score(args):
+    # Direct access to the state variable holding the DDx output text
+    if not hasattr(state, 'ddx') or not state.ddx:
+        print("No differential diagnosis found in state.ddx. Please run /ddx first.")
         return
-    if not state.patient_hpo_ids:
-        print("No HPO IDs extracted. Run /extract_symptoms first.")
+
+    last_text = state.ddx
+    print("[Running symbolic scoring on DDx diseases...]")
+
+    raw_matches = []
+
+    # 1. Target explicit template lines like "- Diagnosis: Brugada Syndrome"
+    for line in last_text.split('\n'):
+        if 'diagnosis:' in line.lower():
+            parts = line.split(':', 1)
+            if len(parts) > 1:
+                cand = parts[1].replace('**', '').strip()
+                if cand:
+                    raw_matches.append(cand)
+
+    # 2. If explicit template lines weren't found, fall back to markdown bold regex
+    if not raw_matches:
+        raw_matches = re.findall(r'(?:^\s*[\d\.\-\*\+]+)?\s*\*\*([^*:\n]+)\*\*', last_text, re.MULTILINE)
+
+    # 3. If still nothing, use standard itemized text-matching character sets
+    if not raw_matches:
+        for line in last_text.split('\n'):
+            line = line.strip()
+            m = re.match(r'^[\d\.\-\*\+\s]+\s*([A-Za-z0-9\s\-\(\),]+)', line)
+            if m:
+                cand = m.group(1).split(':')[0].split(' - ')[0].strip()
+                raw_matches.append(cand)
+
+    # Filter out structural terms and category headers
+    exclude_terms = {"differential diagnosis", "diagnosis", "diagnostics", "diagnostic considerations", "summary", "provisional diagnosis"}
+    diseases = []
+    for match in raw_matches:
+        cleaned = match.strip()
+        if cleaned.lower() not in exclude_terms and len(cleaned) > 2:
+            diseases.append(cleaned)
+
+    print(f"  Parsed {len(diseases)} disease names from DDx.")
+
+    if not diseases:
+        print("No valid candidate diseases could be parsed from state.ddx.")
         return
+
+    # Run the symbolic engine scoring
+    from symbolic_engine import score_ddx_diseases, SymptomSets
+    from hpo_loader import hpo
+
+    print("[HPOLoader] Loading HPO data...")
+    _ = hpo.symptom_name("HP:0000001")
+    print(f"[HPOLoader] Ready — {len(hpo._id_to_symptom)} symptoms, {len(hpo._synonym_to_id)} surface forms, {len(hpo._disease_to_symptoms)} diseases loaded.\n")
+
+    current_syms = SymptomSets(
+        present=state.patient_hpo_ids,
+        absent=state.absent_hpo_ids
+    )
+
+    # Try to pass KG disease symptoms from scanner if loaded
+    kg_syms = None
     try:
-        from symbolic_engine import score_ddx_diseases, SymptomSets
+        from scanner import scanner
+        if scanner._loaded:
+            kg_syms = {k: set(v) for k, v in scanner.disease_symptoms.items()}
+    except Exception:
+        pass
 
-        disease_names = _parse_disease_names_from_ddx(state.ddx)
-        if not disease_names:
-            print("Could not parse disease names from DDx output.")
-            return
+    # FIXED: Flipped current_syms and diseases to match expected engine signature
+    scores = score_ddx_diseases(current_syms, diseases, kg_disease_symptoms=kg_syms)
+    state.symbolic_scores = scores
 
-        print(f"  Parsed {len(disease_names)} disease names from DDx.")
+    # Print ranked results matrix
+    print(f"{'Rank':<5} {'Disease':<47} {'HPO':<6} {'KG':<6} {'Comb':<5} {'Source'}")
+    print("-" * 80)
+    for i, s in enumerate(scores, 1):
+        # Support both dot notation and dictionary notation fallback for flexibility
+        d_name = s.disease_name if hasattr(s, 'disease_name') else s.get('disease_name', '')
+        h_score = s.hpo_score if hasattr(s, 'hpo_score') else s.get('hpo_score', 0.0)
+        k_score = s.kg_score if hasattr(s, 'kg_score') else s.get('kg_score', 0.0)
+        c_score = s.combined_score if hasattr(s, 'combined_score') else s.get('combined_score', 0.0)
+        src = s.source if hasattr(s, 'source') else s.get('source', '')
 
-        symptoms = SymptomSets(
-            present=state.patient_hpo_ids,
-            absent=state.absent_hpo_ids,
-        )
+        print(f" {i:<3}  {d_name[:45]:<47} {h_score:.3f}  {k_score:.3f}  {c_score:.3f} {src}")
 
-        # Try to pass KG disease symptoms from scanner if loaded
-        kg_syms = None
-        try:
-            from scanner import scanner
-            if scanner._loaded:
-                kg_syms = {k: set(v) for k, v in scanner.disease_symptoms.items()}
-        except Exception:
-            pass
+    # Display top First-Order Logic (FOL) strings
+    print("\nFOL strings (top 3):")
+    from symbolic_engine import compile_fol_string
+    for s in scores[:3]:
+        d_name = s.disease_name if hasattr(s, 'disease_name') else s.get('disease_name', '')
+        d_id = s.disease_id if hasattr(s, 'disease_id') else s.get('disease_id', '')
+        fol_str = s.fol_string if hasattr(s, 'fol_string') else s.get('fol_string', '')
 
-        scores = score_ddx_diseases(symptoms, disease_names, kg_disease_symptoms=kg_syms)
-        state.symbolic_scores = scores
-
-        print(f"\n{'Rank':<5} {'Disease':<45} {'HPO':>6} {'KG':>6} {'Comb':>6} {'Source'}")
-        print("-" * 80)
-        for i, ds in enumerate(scores, 1):
-            print(f"  {i:<4} {ds.disease_name[:44]:<45} "
-                  f"{ds.hpo_score:>6.3f} {ds.kg_score:>6.3f} "
-                  f"{ds.combined_score:>6.3f} {ds.source}")
-            if ds.matched_symptoms:
-                print(f"       Matched: {', '.join(ds.matched_symptoms[:4])}")
-            if ds.contradicted:
-                print(f"       ⚠ Contradicted by patient denial: {', '.join(ds.contradicted[:3])}")
-
-        print(f"\nFOL strings (top 3):")
-        for ds in scores[:3]:
-            print(f"\n  [{ds.disease_name}]")
-            # Wrap long FOL strings
-            fol_lines = textwrap.wrap(ds.fol_string, width=72, subsequent_indent="    ")
-            for line in fol_lines:
-                print(f"  {line}")
-
-    except Exception as e:
-        print(f"Scoring failed: {e}")
-        import traceback; traceback.print_exc()
+        print(f"\n  [{d_name}]")
+        if fol_str:
+            print(f"  {fol_str}")
+        elif d_id:
+            print(f"  {compile_fol_string(d_id, current_syms)}")
 
 
 def cmd_fol(args: list[str]):
@@ -410,6 +517,53 @@ def cmd_fol(args: list[str]):
 
     print(f"\nFOL: {fol}")
 
+def cmd_adj_score(args):
+    """
+    Runs adjacency matrix-based scoring using the graph engine.
+    Calculates: Sum(Weight_ij * Patient_Status_i) for each disease j.
+    """
+    if not hasattr(state, 'active_payload') or not state.active_payload:
+        print("No clinical payload. Run /extract_graph first.")
+        return
+
+    print("\n[Running adjacency matrix scoring...]")
+
+    # 1. Define Patient Vector (Present = 1, Absent = -1)
+    present_ids = {s["id"] for s in state.active_payload["presenting_symptoms"]["present"]}
+    absent_ids = {s["id"] for s in state.active_payload["presenting_symptoms"]["absent"]}
+
+    # 2. Get the graph and all nodes
+    # We assume graph_engine has access to the full graph structure
+    G = graph_engine.G # Ensure your graph_engine exposes the graph object G
+
+    # 3. Score candidates
+    scores = []
+    # Identify candidate disease nodes (those labeled as ddx_candidate)
+    candidates = [n for n, d in G.nodes(data=True) if d.get("group") == "ddx_candidate"]
+
+    for d_node in candidates:
+        disease_name = G.nodes[d_node].get("name", d_node)
+        score = 0
+
+        # Iterate over neighbors (symptoms) that point to this disease
+        # Looking for incoming edges (s -> d_node)
+        for s_node in G.predecessors(d_node):
+            weight = G.edges[s_node, d_node].get("weight", 1.0)
+
+            if s_node in present_ids:
+                score += weight  # Confirmed symptom adds to score
+            elif s_node in absent_ids:
+                score -= (weight * 2) # Contradiction (Pertinent Negative) penalizes heavily
+
+        scores.append({"disease_name": disease_name, "score": score})
+
+    # 4. Sort and Display
+    scores.sort(key=lambda x: x["score"], reverse=True)
+
+    print(f"{'Rank':<5} {'Disease':<45} {'Adjacency Score':>15}")
+    print("-" * 65)
+    for i, s in enumerate(scores, 1):
+        print(f"{i:<5} {s['disease_name']:<45} {s['score']:>15.2f}")
 
 def cmd_ask():
     print("\n[Generating ranked clarifying questions...]", flush=True)
@@ -608,7 +762,7 @@ COMMANDS = {
     "/clinical_note":         lambda a: cmd_clinical_note(),
     "/ddx":                   lambda a: cmd_ddx(),
     "/extract_symptoms":      lambda a: cmd_extract_symptoms(),
-    "/score":                 lambda a: cmd_score(),
+    "/score":                 lambda a: cmd_score(a),
     "/fol":                   lambda a: cmd_fol(a),
     "/ask":                   lambda a: cmd_ask(),
     "/rare_disease_scan":     lambda a: cmd_rare_disease_scan(),
@@ -620,6 +774,15 @@ COMMANDS = {
                                          print("Chat history cleared.")),
     "/exit":                  lambda a: sys.exit(0),
     "/quit":                  lambda a: sys.exit(0),
+    "/extract_graph": lambda a: cmd_extract_graph(a),
+    "/graph":         lambda a: cmd_graph(a),
+    "/check":         lambda a: cmd_check(a),
+    "/patient":       lambda a: cmd_patient(a),
+    "/emergency":     lambda a: cmd_emergency(a),
+    "/clear":         lambda a: (state.chat_history.clear(),
+                                 print("Chat history cleared.")),
+    "/exit":          lambda a: sys.exit(0),
+    "/quit":          lambda a: sys.exit(0),
 }
 
 
