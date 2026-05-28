@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent.parent.parent / "Documents/dev/research/CLI-ddx-tool"))
 
 import main
-from main import state, cmd_extract_graph, cmd_ddx, cmd_score, cmd_fol, cmd_ask
+from main import state, cmd_extract_graph, cmd_ddx, cmd_score, cmd_fol, cmd_ask, cmd_graph
 
 case_text = (
     "The patient is a 32-year-old male who presents with recurrent episodes of syncope "
@@ -43,10 +43,6 @@ cmd_ddx()
 print("\n[STEP 3: Scoring candidates via Adjacency Matrix Multiplication (S = V_p * A)]")
 cmd_score([])
 
-# 5. FOL Implication strings
-print("\n[STEP 4: Renders FOL implication strings for candidate diseases]")
-cmd_fol([])
-
-# 6. Askable symptoms list
-print("\n[STEP 5: Generating ranked clarifying questions]")
-cmd_ask()
+# 5. Graph Relationships in Sections
+print("\n[STEP 4: Displaying topological graph relationships by sections]")
+cmd_graph(None)

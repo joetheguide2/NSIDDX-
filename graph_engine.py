@@ -45,9 +45,10 @@ class ClinicalGraphEngine:
         Builds the clinical knowledge network graph based on PrimeKG mapping paths,
         outputs standard Mermaid markdown code blocks, and compiles a Matplotlib render pass.
         """
+        import re
         G = nx.DiGraph()
         self.G = G
-        safe_id = lambda r_id: r_id.replace(":", "_").replace("-", "_")
+        safe_id = lambda r_id: re.sub(r'[^a-zA-Z0-9_]', '_', r_id.replace(":", "_").replace("-", "_"))
 
         color_map = {}
         labels = {}
@@ -109,33 +110,43 @@ class ClinicalGraphEngine:
                 self._kg_lookup_built = True
 
         for d_id in candidate_ddx:
-            d_name = self.id_to_disease.get(d_id, f"Disease {d_id}")
+            if not d_id or str(d_id).strip() == "":
+                continue
+            d_name = self.id_to_disease.get(d_id, d_id)
             G.add_node(d_id, name=d_name, type="ddx_candidate")
             color_map[d_id] = "#4caf50"
             labels[d_id] = d_name
             d_name_lower = d_name.lower().strip()
             
+            from hpo_loader import hpo as hpo_instance
+            hpo_present_ids = hpo_instance.disease_present_ids(d_id) if d_id in hpo_instance._id_to_disease else set()
+
             for s in extracted_payload.get("presenting_symptoms", {}).get("present", []):
                 s_id = s["id"]
                 s_id_clean = str(int(s_id[3:])) if s_id.startswith("HP:") else s_id
                 
-                # Check if edge exists in PrimeKG
-                edge_exists = False
+                # Check PrimeKG
+                in_primekg = False
                 if hasattr(self, "_disease_symptom_edges"):
-                    edge_exists = (d_name_lower, s_id_clean) in self._disease_symptom_edges
+                    in_primekg = (d_name_lower, s_id_clean) in self._disease_symptom_edges
                 
-                if edge_exists:
-                    # Pull weight based on statistical prevalence/likelihood ratio
-                    symptom_count = self._symptom_disease_counts.get(s_id_clean, 1)
-                    import math
-                    # Use log10 for smooth scaling of weight, e.g. min 1.0, max 5.0
-                    weight = round(math.log10(self._total_diseases_in_kg / symptom_count) + 1.0, 3)
-                    lbl = f"explains\n(w={weight})"
-                else:
-                    weight = 0.1
-                    lbl = "explains\n(w=0.1)"
+                # Check HPO
+                in_hpo = s_id in hpo_present_ids
                 
-                G.add_edge(d_id, s["id"], label=lbl, weight=weight)
+                # Only add explanations edge if there's a link in PrimeKG or HPO
+                if in_primekg or in_hpo:
+                    if in_primekg:
+                        # Pull weight based on statistical prevalence/likelihood ratio
+                        symptom_count = self._symptom_disease_counts.get(s_id_clean, 1)
+                        import math
+                        weight = round(math.log10(self._total_diseases_in_kg / symptom_count) + 1.0, 3)
+                        lbl = f"explains\n(w={weight})"
+                    else:
+                        # Present in HPO but not PrimeKG: assign a standard weight
+                        weight = 1.0
+                        lbl = "explains\n(hpo)"
+                    
+                    G.add_edge(d_id, s["id"], label=lbl, weight=weight)
 
         # --- PART A: MERMAID OUTPUT COMPILATION USING HEX ESCAPED BACKTICKS ---
         mm_lines = ["\x60\x60\x60mermaid", "graph TD", '    Patient(("PATIENT CENTRIC NODE"))']

@@ -277,19 +277,96 @@ def cmd_extract_graph(args):
         import traceback; traceback.print_exc()
 
 def cmd_graph(args):
-    """Generates and displays the topological relationship map in Mermaid format."""
-    if not state.patient_hpo_ids and not state.active_payload["family_history"]:
+    """Generates and displays the clinical topological relationships by sections and outputs Mermaid code."""
+    if not state.patient_hpo_ids and not (hasattr(state, 'active_payload') and state.active_payload.get("family_history")):
         print("No active clinical data available. Run /extract_graph first.")
         return
 
-    # Attempt to retrieve top active candidate IDs from your engine's score calculation history
+    # Retrieve top active candidate IDs (or names if ID is absent) from the differential list
     candidates = []
     if hasattr(state, 'symbolic_scores') and state.symbolic_scores:
-        # Pull up to top 5 scoring candidates
-        candidates = [ds.disease_id for ds in state.symbolic_scores[:5] if hasattr(ds, 'disease_id')]
+        candidates = [ds.disease_id if ds.disease_id else ds.disease_name for ds in state.symbolic_scores[:5]]
 
+    # Run the generator to construct and expose graph_engine.G
     chart = graph_engine.generate_mermaid(state.active_payload, candidates)
-    print("\n--- MERMAID CLINICAL KNOWLEDGE GRAPH ---")
+    G = graph_engine.G
+
+    print("\n" + "="*80)
+    print("CLINICAL TOPOLOGICAL RELATIONSHIP MAP")
+    print("="*80)
+
+    # 1. Patient Presentation
+    print("\n[Patient Presentation]")
+    present_nodes = [n for n, d in G.nodes(data=True) if d.get("type") == "present_symptom"]
+    absent_nodes = [n for n, d in G.nodes(data=True) if d.get("type") == "absent_symptom"]
+
+    if present_nodes:
+        print("  Presents with:")
+        for n in sorted(present_nodes):
+            name = G.nodes[n].get("name", n)
+            print(f"    - {name} ({n})")
+    else:
+        print("  Presents with: (None)")
+
+    if absent_nodes:
+        print("  Explicitly denies (Absent):")
+        for n in sorted(absent_nodes):
+            name = G.nodes[n].get("name", n)
+            print(f"    - {name} ({n})")
+
+    # 2. PMH and Family History
+    pmh_nodes = [n for n, d in G.nodes(data=True) if d.get("type") == "pmh_present"]
+    fhx_nodes = [n for n, d in G.nodes(data=True) if d.get("type") == "family_history"]
+
+    if pmh_nodes or fhx_nodes:
+        print("\n[Clinical History]")
+        for n in sorted(pmh_nodes):
+            name = G.nodes[n].get("name", n)
+            print(f"    - Past Medical History: {name} ({n})")
+        for n in sorted(fhx_nodes):
+            name = G.nodes[n].get("name", n)
+            print(f"    - {name}")
+
+    # 3. Explanations (Candidate Diseases -> Symptoms)
+    candidate_nodes = [n for n, d in G.nodes(data=True) if d.get("type") == "ddx_candidate"]
+    if candidate_nodes:
+        print("\n[Differential Explanations (PrimeKG Weights)]")
+        for cand in candidate_nodes:
+            cand_name = G.nodes[cand].get("name", cand)
+            explained_edges = []
+            for u, v, d in G.edges(data=True):
+                # Target the explains edges
+                if u == cand and d.get("label", "").startswith("explains"):
+                    symptom_name = G.nodes[v].get("name", v)
+                    weight = d.get("weight")
+                    explained_edges.append((symptom_name, v, weight))
+            
+            if explained_edges:
+                print(f"  * {cand_name} ({cand}) explains:")
+                # Sort by weight descending (strongest explanations first)
+                for s_name, s_id, w in sorted(explained_edges, key=lambda x: x[2] if x[2] is not None else 0.0, reverse=True):
+                    w_str = f"{w:.3f}" if w is not None else "1.0"
+                    print(f"      - {s_name} ({s_id}) [Likelihood Weight: {w_str}]")
+
+    # 4. Inter-Symptom Connections
+    inter_symptom_edges = []
+    for u, v, d in G.edges(data=True):
+        u_type = G.nodes[u].get("type")
+        v_type = G.nodes[v].get("type")
+        if u_type in ("present_symptom", "absent_symptom") and v_type in ("present_symptom", "absent_symptom"):
+            u_name = G.nodes[u].get("name", u)
+            v_name = G.nodes[v].get("name", v)
+            rel = d.get("label", "linked_to")
+            inter_symptom_edges.append(f"    - {u_name} ({u}) --[{rel}]--> {v_name} ({v})")
+
+    if inter_symptom_edges:
+        print("\n[Inter-Symptom Path Associations (PrimeKG)]")
+        for edge_str in sorted(inter_symptom_edges):
+            print(edge_str)
+
+    print("\n" + "="*80)
+    print("MERMAID KNOWLEDGE GRAPH SCHEMA")
+    print("="*80)
     print(chart)
 
 def cmd_summarise_chat():
