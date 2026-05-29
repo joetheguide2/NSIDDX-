@@ -40,6 +40,15 @@ class ClinicalGraphEngine:
                 except Exception as e:
                     print(f"[Warning: GraphEngine failed loading feather data at {path}: {e}]")
 
+        # Load KG disease name -> x_id mapping for disease-disease edges
+        self._kg_name_to_id: dict[str, str] = {}
+        self._kg_id_to_name: dict[str, str] = {}
+        kg_id_path = HPO_DIR / "kg_disease_to_id.json"
+        if kg_id_path.exists():
+            with open(kg_id_path, "r") as f:
+                self._kg_name_to_id = json.load(f)
+            self._kg_id_to_name = {v: k for k, v in self._kg_name_to_id.items()}
+
     def generate_mermaid(self, extracted_payload: dict, candidate_ddx: list) -> str:
         """
         Builds the clinical knowledge network graph based on PrimeKG mapping paths,
@@ -109,10 +118,14 @@ class ClinicalGraphEngine:
                 self._total_diseases_in_kg = pheno_df["x_id"].nunique()
                 self._kg_lookup_built = True
 
-        for d_id in candidate_ddx:
+        for entry in candidate_ddx:
+            if isinstance(entry, tuple):
+                d_id, d_display_name = entry
+            else:
+                d_id, d_display_name = entry, entry
             if not d_id or str(d_id).strip() == "":
                 continue
-            d_name = self.id_to_disease.get(d_id, d_id)
+            d_name = self.id_to_disease.get(d_id, self._kg_id_to_name.get(d_id, d_display_name))
             G.add_node(d_id, name=d_name, type="ddx_candidate")
             color_map[d_id] = "#4caf50"
             labels[d_id] = d_name
@@ -147,6 +160,49 @@ class ClinicalGraphEngine:
                         lbl = "explains\n(hpo)"
                     
                     G.add_edge(d_id, s["id"], label=lbl, weight=weight)
+
+        # 6. Disease-disease edges from PrimeKG
+        if self.primekg_df is not None and len(candidate_ddx) >= 2:
+            # Build set of x_ids for candidates — look up by name if needed
+            candidate_xids: set[str] = set()
+            candidate_node_map: dict[str, str] = {}  # x_id -> node_id
+            for entry in candidate_ddx:
+                if isinstance(entry, tuple):
+                    d_id, d_display_name = entry
+                else:
+                    d_id, d_display_name = entry, entry
+                if not d_id or str(d_id).strip() == "":
+                    continue
+
+                # If d_id is already a numeric x_id, use it directly
+                if d_id.isdigit():
+                    candidate_xids.add(d_id)
+                    candidate_node_map[d_id] = d_id
+                    continue
+
+                # Try KG name lookup using the original display name
+                name_for_lookup = d_display_name.lower().strip()
+                if name_for_lookup in self._kg_name_to_id:
+                    xid = self._kg_name_to_id[name_for_lookup]
+                    candidate_xids.add(xid)
+                    candidate_node_map[xid] = d_id
+
+                # Also try the raw d_id string
+                qid = self._kg_name_to_id.get(d_id.lower().strip())
+                if qid:
+                    candidate_xids.add(qid)
+                    candidate_node_map[qid] = d_id
+
+            if len(candidate_xids) >= 2:
+                dd_edges = self.primekg_df[self.primekg_df["relation"] == "disease_disease"]
+                for _, row in dd_edges.iterrows():
+                    x_id = str(row["x_id"]).strip()
+                    y_id = str(row["y_id"]).strip()
+                    if x_id in candidate_xids and y_id in candidate_xids:
+                        x_node = candidate_node_map.get(x_id, x_id)
+                        y_node = candidate_node_map.get(y_id, y_id)
+                        if G.has_node(x_node) and G.has_node(y_node):
+                            G.add_edge(x_node, y_node, label="disease_disease")
 
         # --- PART A: MERMAID OUTPUT COMPILATION USING HEX ESCAPED BACKTICKS ---
         mm_lines = ["\x60\x60\x60mermaid", "graph TD", '    Patient(("PATIENT CENTRIC NODE"))']

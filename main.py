@@ -139,6 +139,9 @@ class State:
         # Rare disease scan results
         self.rare_disease_scan_results: dict | None = None
 
+        # Manually managed DDx entries (persist across /ddx runs)
+        self.manual_ddx: list[str] = []
+
     def add_user(self, text: str):
         self.chat_history.append({"role": "user", "content": text})
 
@@ -177,16 +180,29 @@ state = State()
 def _parse_disease_names_from_ddx(ddx_text: str) -> list[str]:
     """
     Extract disease names from DDx text.
-    Looks for lines matching: N. ... → ... → Disease Name
-    Falls back to extracting capitalised multi-word phrases.
+    Handles two formats:
+      1. "- Diagnosis: <name>"  (current LLM output)
+      2. "N. ... → ... → <name>" (legacy format)
     """
     names = []
-    # Pattern: numbered entry ending in "→ Disease Name" or "-> Disease Name"
-    arrow_pattern = re.compile(r'[→>]\s*([A-Z][^\n\r→>]+?)(?:\s*$|\n)', re.MULTILINE)
-    for m in arrow_pattern.finditer(ddx_text):
-        name = m.group(1).strip().rstrip(".")
-        if len(name) > 3:
-            names.append(name)
+
+    # Format 1: "- Diagnosis: <name>" or "**Diagnosis:** <name>"
+    for line in ddx_text.split('\n'):
+        if 'diagnosis:' in line.lower():
+            parts = line.split(':', 1)
+            if len(parts) > 1:
+                cand = parts[1].replace('**', '').strip()
+                if cand and len(cand) > 3:
+                    names.append(cand)
+
+    # Format 2: arrow pattern  "→ <name>" or "-> <name>" at end of line
+    if not names:
+        arrow_pattern = re.compile(r'[→>]\s*([A-Z][^\n\r→>]+?)(?:\s*$|\n)', re.MULTILINE)
+        for m in arrow_pattern.finditer(ddx_text):
+            name = m.group(1).strip().rstrip(".")
+            if len(name) > 3:
+                names.append(name)
+
     # Deduplicate preserving order
     seen = set()
     result = []
@@ -217,11 +233,18 @@ def show_help():
       /extract_symptoms            Extract + HPO-resolve symptoms (present & absent)
       /score                       Run symbolic scoring on DDx diseases
       /fol [disease_name]          Render FOL string for current symptoms + disease
+      /llm_fol                     Ask LLM to generate FOL per diagnosis from DDx text
+      /extract_fol                 Extract symptoms via MedSpacy + FOL per diagnosis from DDx
       /ask                         Generate ranked clarifying questions from top DDx
       /rare_disease_scan           Run rare disease scanner (from summary)
       /rare_disease_scan_deep      Run rare disease scanner (summary + DDx)
+      /score_rare                  Score rare disease candidates from last scan
       /check [field]               Show state: summary|note|ddx|symptoms|score|scan|all
       /patient <name> [symptoms]   Set patient name and initial symptom strings
+      /add_symptom <symptom>       Add a symptom to present list
+      /delete_symptom [numbers]    List symptoms; delete by number(s)
+      /add_ddx <disease>           Add a disease to the DDx list
+      /remove_ddx [numbers]        List DDx entries; remove by number(s)
       /clear                       Clear chat history
       /emergency <description>     Emergency protocol
       /exit                        Exit
@@ -229,13 +252,15 @@ def show_help():
 from symptom_extractor import advanced_extractor
 from graph_engine import graph_engine
 
-# Initialize an active payload placeholder dictionary inside your App state if not already present
+# Ensure backward-compat fields exist on state
 if not hasattr(state, 'active_payload') or state.active_payload is None:
     state.active_payload = {
         "presenting_symptoms": {"present": [], "absent": []},
         "past_medical_history": {"present": [], "absent": []},
         "family_history": []
     }
+if not hasattr(state, 'manual_ddx'):
+    state.manual_ddx = []
 
 def cmd_extract_graph(args):
     """Executes structural extraction using MedSpacy while maintaining backwards-compatible HPO IDs and display names."""
@@ -282,10 +307,10 @@ def cmd_graph(args):
         print("No active clinical data available. Run /extract_graph first.")
         return
 
-    # Retrieve top active candidate IDs (or names if ID is absent) from the differential list
+    # Retrieve top active candidate IDs with display names from the differential list
     candidates = []
     if hasattr(state, 'symbolic_scores') and state.symbolic_scores:
-        candidates = [ds.disease_id if ds.disease_id else ds.disease_name for ds in state.symbolic_scores[:5]]
+        candidates = [(ds.disease_id if ds.disease_id else ds.disease_name, ds.disease_name) for ds in state.symbolic_scores[:5]]
 
     # Run the generator to construct and expose graph_engine.G
     chart = graph_engine.generate_mermaid(state.active_payload, candidates)
@@ -438,51 +463,95 @@ def cmd_ddx():
 
 # cmd_extract_symptoms is deprecated. /extract_symptoms is now routed directly to cmd_extract_graph.
 
+def _display_scores(scores, current_syms=None):
+    """Display ranked score table and top FOL strings."""
+    print(f"{'Rank':<5} {'Disease (query)':<47} {'HPO':<6} {'KG':<6} {'Comb':<5} {'Source'}")
+    print("-" * 80)
+    for i, s in enumerate(scores, 1):
+        q_name = getattr(s, 'query_name', getattr(s, 'disease_name', ''))
+        d_name = getattr(s, 'disease_name', '')
+        k_name = getattr(s, 'kg_name', '')
+        h_score = getattr(s, 'hpo_score', 0.0)
+        k_score = getattr(s, 'kg_score', 0.0)
+        c_score = getattr(s, 'combined_score', 0.0)
+        src = getattr(s, 'source', '')
+
+        show_hpo = bool(d_name and d_name != q_name)
+        show_kg  = bool(k_name)
+
+        print(f" {i:<3}  {q_name[:45]:<47} {h_score:.3f}  {k_score:.3f}  {c_score:.3f} {src}")
+        if show_hpo:
+            print(f"       HPO \u2192 {d_name[:60]}")
+        if show_kg:
+            print(f"       KG  \u2192 {k_name[:60]}")
+
+    print("\nFOL strings (top 3):")
+    from symbolic_engine import compile_fol_string
+    for s in scores[:3]:
+        d_name = s.disease_name if hasattr(s, 'disease_name') else s.get('disease_name', '')
+        d_id = s.disease_id if hasattr(s, 'disease_id') else s.get('disease_id', '')
+        fol_str = s.fol_string if hasattr(s, 'fol_string') else s.get('fol_string', '')
+
+        print(f"\n  [{d_name}]")
+        if fol_str:
+            print(f"  {fol_str}")
+        elif d_id:
+            print(f"  {compile_fol_string(d_id, current_syms)}")
+
+
 def cmd_score(args):
-    # Direct access to the state variable holding the DDx output text
-    if not hasattr(state, 'ddx') or not state.ddx:
-        print("No differential diagnosis found in state.ddx. Please run /ddx first.")
-        return
+    from hpo_loader import hpo
 
-    last_text = state.ddx
-    print("[Running symbolic scoring on DDx diseases...]")
+    # Merge LLM-generated DDx with manual entries
+    diseases = []
+    if hasattr(state, 'ddx') and state.ddx:
+        print("[Running symbolic scoring on DDx diseases...]")
+        last_text = state.ddx
 
-    raw_matches = []
+        raw_matches = []
 
-    # 1. Target explicit template lines like "- Diagnosis: Brugada Syndrome"
-    for line in last_text.split('\n'):
-        if 'diagnosis:' in line.lower():
-            parts = line.split(':', 1)
-            if len(parts) > 1:
-                cand = parts[1].replace('**', '').strip()
-                if cand:
+        # 1. Target explicit template lines like "- Diagnosis: Brugada Syndrome"
+        for line in last_text.split('\n'):
+            if 'diagnosis:' in line.lower():
+                parts = line.split(':', 1)
+                if len(parts) > 1:
+                    cand = parts[1].replace('**', '').strip()
+                    if cand:
+                        raw_matches.append(cand)
+
+        # 2. If explicit template lines weren't found, fall back to markdown bold regex
+        if not raw_matches:
+            raw_matches = re.findall(r'(?:^\s*[\d\.\-\*\+]+)?\s*\*\*([^*:\n]+)\*\*', last_text, re.MULTILINE)
+
+        # 3. If still nothing, use standard itemized text-matching character sets
+        if not raw_matches:
+            for line in last_text.split('\n'):
+                line = line.strip()
+                m = re.match(r'^[\d\.\-\*\+\s]+\s*([A-Za-z0-9\s\-\(\),]+)', line)
+                if m:
+                    cand = m.group(1).split(':')[0].split(' - ')[0].strip()
                     raw_matches.append(cand)
 
-    # 2. If explicit template lines weren't found, fall back to markdown bold regex
-    if not raw_matches:
-        raw_matches = re.findall(r'(?:^\s*[\d\.\-\*\+]+)?\s*\*\*([^*:\n]+)\*\*', last_text, re.MULTILINE)
+        # Filter out structural terms and category headers
+        exclude_terms = {"differential diagnosis", "diagnosis", "diagnostics", "diagnostic considerations", "summary", "provisional diagnosis"}
+        for match in raw_matches:
+            cleaned = match.strip()
+            if cleaned.lower() not in exclude_terms and len(cleaned) > 2:
+                diseases.append(cleaned)
 
-    # 3. If still nothing, use standard itemized text-matching character sets
-    if not raw_matches:
-        for line in last_text.split('\n'):
-            line = line.strip()
-            m = re.match(r'^[\d\.\-\*\+\s]+\s*([A-Za-z0-9\s\-\(\),]+)', line)
-            if m:
-                cand = m.group(1).split(':')[0].split(' - ')[0].strip()
-                raw_matches.append(cand)
+        print(f"  Parsed {len(diseases)} disease names from DDx text.")
 
-    # Filter out structural terms and category headers
-    exclude_terms = {"differential diagnosis", "diagnosis", "diagnostics", "diagnostic considerations", "summary", "provisional diagnosis"}
-    diseases = []
-    for match in raw_matches:
-        cleaned = match.strip()
-        if cleaned.lower() not in exclude_terms and len(cleaned) > 2:
-            diseases.append(cleaned)
-
-    print(f"  Parsed {len(diseases)} disease names from DDx.")
+    # Merge manual DDx entries (deduplicated)
+    if state.manual_ddx:
+        seen_names = {d.lower() for d in diseases}
+        for d in state.manual_ddx:
+            if d.lower() not in seen_names:
+                diseases.append(d)
+                seen_names.add(d.lower())
+        print(f"  Added {len(state.manual_ddx)} manual DDx entries ({len(diseases)} total).")
 
     if not diseases:
-        print("No valid candidate diseases could be parsed from state.ddx.")
+        print("No diseases to score. Use /ddx or /add_ddx to add candidates.")
         return
 
     # Run the symbolic engine scoring
@@ -502,6 +571,7 @@ def cmd_score(args):
     kg_syms = None
     try:
         from scanner import scanner
+        scanner._load()  # ensure scanner indices are built
         if scanner._loaded:
             kg_syms = {k: set(v) for k, v in scanner.disease_symptoms.items()}
     except Exception:
@@ -511,32 +581,7 @@ def cmd_score(args):
     scores = score_ddx_diseases(current_syms, diseases, kg_disease_symptoms=kg_syms)
     state.symbolic_scores = scores
 
-    # Print ranked results matrix
-    print(f"{'Rank':<5} {'Disease':<47} {'HPO':<6} {'KG':<6} {'Comb':<5} {'Source'}")
-    print("-" * 80)
-    for i, s in enumerate(scores, 1):
-        # Support both dot notation and dictionary notation fallback for flexibility
-        d_name = s.disease_name if hasattr(s, 'disease_name') else s.get('disease_name', '')
-        h_score = s.hpo_score if hasattr(s, 'hpo_score') else s.get('hpo_score', 0.0)
-        k_score = s.kg_score if hasattr(s, 'kg_score') else s.get('kg_score', 0.0)
-        c_score = s.combined_score if hasattr(s, 'combined_score') else s.get('combined_score', 0.0)
-        src = s.source if hasattr(s, 'source') else s.get('source', '')
-
-        print(f" {i:<3}  {d_name[:45]:<47} {h_score:.3f}  {k_score:.3f}  {c_score:.3f} {src}")
-
-    # Display top First-Order Logic (FOL) strings
-    print("\nFOL strings (top 3):")
-    from symbolic_engine import compile_fol_string
-    for s in scores[:3]:
-        d_name = s.disease_name if hasattr(s, 'disease_name') else s.get('disease_name', '')
-        d_id = s.disease_id if hasattr(s, 'disease_id') else s.get('disease_id', '')
-        fol_str = s.fol_string if hasattr(s, 'fol_string') else s.get('fol_string', '')
-
-        print(f"\n  [{d_name}]")
-        if fol_str:
-            print(f"  {fol_str}")
-        elif d_id:
-            print(f"  {compile_fol_string(d_id, current_syms)}")
+    _display_scores(scores, current_syms)
 
 
 def cmd_fol(args: list[str]):
@@ -566,6 +611,115 @@ def cmd_fol(args: list[str]):
         fol = compile_fol_string(state.patient_hpo_ids, state.absent_hpo_ids, "?")
 
     print(f"\nFOL: {fol}")
+
+
+def cmd_llm_fol(args):
+    """Send state.ddx to LLM and ask for one FOL string per diagnosis."""
+    if not hasattr(state, 'ddx') or not state.ddx:
+        print("No DDx found. Run /ddx first.")
+        return
+    from llm_client import simple_prompt
+    prompt = textwrap.dedent("""\
+    You are a clinical FOL (First-Order Logic) generator.
+
+    Given the differential diagnosis text below, output exactly one FOL line per diagnosis
+    in this format:
+
+    1. [ (Symptom1) ∧ (Symptom2) ∧ ¬(AbsentSymptom) ] ⇒ Diagnosis Name
+
+    Rules:
+    - Use ∧ to join present symptoms, ¬ for denied/absent symptoms.
+    - Only include symptoms explicitly mentioned as present or absent in the DDx evidence.
+    - Use the exact diagnosis name as it appears in the DDx.
+    - One numbered line per diagnosis, nothing else.
+
+    DDx text:
+    """)
+    context = state.ddx
+    print("\n[LLM FOL generation...]")
+    result = simple_prompt(prompt, context, max_tokens=4096, temperature=0.3)
+    print("\n" + result)
+
+
+def cmd_extract_fol(args):
+    """Extract symptoms via MedSpacy + LLM, parse diseases from DDx, print FOL per disease."""
+    transcript = "\n".join([f"{m['role']}: {m['content']}" for m in state.chat_history])
+    if not transcript.strip():
+        print("Chat transcript is empty. Please talk to the assistant first.")
+        return
+    if not hasattr(state, 'ddx') or not state.ddx:
+        print("No DDx found. Run /ddx first.")
+        return
+
+    from llm_client import chat
+    from symptom_extractor import advanced_extractor
+    from symbolic_engine import compile_fol_string
+
+    # 1. Extract symptoms via existing pipeline
+    print("\n[Extracting symptoms...]")
+    try:
+        structured_md = chat([
+            {"role": "system", "content": STRUCTURE_SUMMARIZE_PROMPT},
+            {"role": "user", "content": f"Analyze this conversation history:\n{transcript}"}
+        ])
+        payload = advanced_extractor.extract_clinical_payload(structured_md)
+        present_ids = {s["id"] for s in payload["presenting_symptoms"]["present"]}
+        absent_ids = {s["id"] for s in payload["presenting_symptoms"]["absent"]}
+    except Exception as e:
+        print(f"Extraction failed: {e}")
+        return
+
+    # 2. Parse disease names from state.ddx
+    diseases = _parse_disease_names_from_ddx(state.ddx)
+    if not diseases:
+        print("No disease names could be parsed from state.ddx.")
+        return
+
+    # 3. Generate FOL for each disease (no HPO profile filtering)
+    print(f"\nFOL strings ({len(diseases)} diseases, {len(present_ids)} present / {len(absent_ids)} absent HPO IDs):\n")
+    for d in diseases:
+        fol = compile_fol_string(present_ids, absent_ids, d)
+        print(f"  {fol}")
+
+
+def cmd_score_rare():
+    from hpo_loader import hpo
+    from symbolic_engine import score_ddx_diseases, SymptomSets
+
+    if not state.rare_disease_scan_results:
+        print("No rare disease scan results. Run /rare_disease_scan first.")
+        return
+
+    matches = state.rare_disease_scan_results.get("rare_disease_matches", [])
+    if not matches:
+        print("No rare disease candidates found.")
+        return
+
+    diseases = [m["disease_name"] for m in matches]
+    print(f"[Scoring {len(diseases)} rare disease candidates...]")
+
+    print("[HPOLoader] Loading HPO data...")
+    _ = hpo.symptom_name("HP:0000001")
+    print(f"[HPOLoader] Ready \u2014 {len(hpo._id_to_symptom)} symptoms, {len(hpo._synonym_to_id)} surface forms, {len(hpo._disease_to_symptoms)} diseases loaded.\n")
+
+    current_syms = SymptomSets(
+        present=state.patient_hpo_ids,
+        absent=state.absent_hpo_ids
+    )
+
+    kg_syms = None
+    try:
+        from scanner import scanner
+        scanner._load()
+        if scanner._loaded:
+            kg_syms = {k: set(v) for k, v in scanner.disease_symptoms.items()}
+    except Exception:
+        pass
+
+    scores = score_ddx_diseases(current_syms, diseases, kg_disease_symptoms=kg_syms)
+    state.symbolic_scores = scores
+    _display_scores(scores, current_syms)
+
 
 def cmd_adj_score(args):
     """
@@ -663,14 +817,11 @@ def _run_scan(context: str):
         results = scanner.scan(context, symptom_list)
         state.rare_disease_scan_results = results
         print(f"\n{results['scan_summary']}")
-        print(f"  Plausible: {results['plausible_count']}, Uncertain: {results['uncertain_count']}")
         for i, m in enumerate(results["rare_disease_matches"], 1):
             print(f"\n  {i}. {m['disease_name']}")
-            print(f"     Confidence : {m['confidence']}  |  Judgment: {m['llm_judgment']}")
+            print(f"     Confidence : {m['confidence']}")
             if m["matching_symptoms"]:
                 print(f"     Matching   : {', '.join(m['matching_symptoms'][:5])}")
-            if m.get("llm_reasoning"):
-                print(f"     Reasoning  : {m['llm_reasoning'][:120]}")
     except Exception as e:
         print(f"Scan failed: {e}")
 
@@ -708,8 +859,12 @@ def cmd_check(args: list[str]):
         print()
 
     if target in ("ddx", "all"):
-        print("DIFFERENTIAL DIAGNOSIS:")
+        print("DIFFERENTIAL DIAGNOSIS (LLM):")
         print(state.ddx or "(empty)")
+        if state.manual_ddx:
+            print(f"\nMANUAL DDx ENTRIES ({len(state.manual_ddx)}):")
+            for i, d in enumerate(state.manual_ddx, 1):
+                print(f"  {i}. {d}")
         print()
 
     if target in ("symptoms", "all"):
@@ -746,7 +901,7 @@ def cmd_check(args: list[str]):
             print(f"  {r['scan_summary']}")
             for i, m in enumerate(r["rare_disease_matches"], 1):
                 print(f"  {i}. {m['disease_name']}  "
-                      f"(confidence: {m['confidence']}, judgment: {m['llm_judgment']})")
+                      f"(confidence: {m['confidence']})")
         else:
             print("  (none)")
         print()
@@ -786,6 +941,128 @@ def cmd_patient(args: list[str]):
         print(f"Resolved HPO IDs: {len(state.patient_hpo_ids)}")
 
 
+def cmd_add_symptom(args: list[str]):
+    if not args:
+        print("Usage: /add_symptom <symptom name>")
+        return
+    try:
+        from hpo_loader import hpo
+    except Exception:
+        print("HPO loader not available.")
+        return
+    name = " ".join(args)
+    hid = hpo.resolve_symptom(name)
+    if hid:
+        state.patient_symptoms.append(name)
+        state.patient_hpo_ids.add(hid)
+        print(f"Added: {name}  →  {hid}  ({hpo.symptom_name(hid)})")
+    else:
+        state.patient_symptoms.append(name)
+        print(f"Added (unresolved): {name}")
+
+
+def cmd_delete_symptom(args: list[str]):
+    try:
+        from hpo_loader import hpo
+    except Exception:
+        print("HPO loader not available.")
+        return
+
+    combined = state.patient_symptoms + [f"¬{s}" for s in state.absent_symptoms]
+    n_present = len(state.patient_symptoms)
+    if not combined:
+        print("No symptoms to delete.")
+        return
+
+    if args:
+        indices = []
+        for a in args:
+            for token in a.replace(",", " ").split():
+                try:
+                    indices.append(int(token) - 1)
+                except ValueError:
+                    pass
+    else:
+        print("Symptoms:")
+        for i, s in enumerate(combined, 1):
+            print(f"  {i}. {s}")
+        raw = input("Enter numbers to delete (comma/space separated): ").strip()
+        if not raw:
+            return
+        indices = []
+        for token in raw.replace(",", " ").split():
+            try:
+                indices.append(int(token) - 1)
+            except ValueError:
+                pass
+
+    removed_present = []
+    removed_absent = []
+    for idx in sorted(set(indices), reverse=True):
+        if 0 <= idx < len(combined):
+            name = combined[idx]
+            if idx < n_present:
+                state.patient_symptoms.pop(idx)
+                removed_present.append(name)
+            else:
+                state.absent_symptoms.pop(idx - n_present)
+                removed_absent.append(name)
+
+    if removed_present:
+        state.patient_hpo_ids = {hid for s in state.patient_symptoms
+                                 if (hid := hpo.resolve_symptom(s))}
+        print(f"Removed present: {', '.join(removed_present)}")
+    if removed_absent:
+        state.absent_hpo_ids = {hid for s in state.absent_symptoms
+                                if (hid := hpo.resolve_symptom(s))}
+        print(f"Removed absent: {', '.join(removed_absent)}")
+
+
+def cmd_add_ddx(args: list[str]):
+    if not args:
+        print("Usage: /add_ddx <disease name>")
+        return
+    name = " ".join(args)
+    state.manual_ddx.append(name)
+    print(f"Added to DDx list: {name}")
+
+
+def cmd_remove_ddx(args: list[str]):
+    if not state.manual_ddx:
+        print("No manual DDx entries.")
+        return
+
+    if args:
+        indices = []
+        for a in args:
+            for token in a.replace(",", " ").split():
+                try:
+                    indices.append(int(token) - 1)
+                except ValueError:
+                    pass
+    else:
+        print("Manual DDx entries:")
+        for i, d in enumerate(state.manual_ddx, 1):
+            print(f"  {i}. {d}")
+        raw = input("Enter numbers to remove (comma/space separated): ").strip()
+        if not raw:
+            return
+        indices = []
+        for token in raw.replace(",", " ").split():
+            try:
+                indices.append(int(token) - 1)
+            except ValueError:
+                pass
+
+    removed = []
+    for idx in sorted(set(indices), reverse=True):
+        if 0 <= idx < len(state.manual_ddx):
+            removed.append(state.manual_ddx.pop(idx))
+
+    if removed:
+        print(f"Removed from DDx list: {', '.join(removed)}")
+
+
 def cmd_emergency(args: list[str]):
     if not args:
         print("Usage: /emergency <description>")
@@ -813,12 +1090,19 @@ COMMANDS = {
     "/ddx":                   lambda a: cmd_ddx(),
     "/extract_symptoms":      lambda a: cmd_extract_graph(a),
     "/score":                 lambda a: cmd_score(a),
+    "/score_rare":            lambda a: cmd_score_rare(),
     "/fol":                   lambda a: cmd_fol(a),
+    "/llm_fol":               lambda a: cmd_llm_fol(a),
+    "/extract_fol":           lambda a: cmd_extract_fol(a),
     "/ask":                   lambda a: cmd_ask(),
     "/rare_disease_scan":     lambda a: cmd_rare_disease_scan(),
     "/rare_disease_scan_deep":lambda a: cmd_rare_disease_scan_deep(),
     "/check":                 lambda a: cmd_check(a),
     "/patient":               lambda a: cmd_patient(a),
+    "/add_symptom":           lambda a: cmd_add_symptom(a),
+    "/delete_symptom":        lambda a: cmd_delete_symptom(a),
+    "/add_ddx":               lambda a: cmd_add_ddx(a),
+    "/remove_ddx":            lambda a: cmd_remove_ddx(a),
     "/emergency":             lambda a: cmd_emergency(a),
     "/clear":                 lambda a: (state.chat_history.clear(),
                                          print("Chat history cleared.")),

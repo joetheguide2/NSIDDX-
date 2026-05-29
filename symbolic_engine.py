@@ -38,18 +38,20 @@ class DiseaseScore:
     Full scoring result for one candidate disease.
     """
     disease_id:          str
-    disease_name:        str
-    hpo_score:           float          # hybrid score against HPO profile
-    kg_score:            float          # presence-only score against PrimeKG
-    combined_score:      float          # weighted combination
+    disease_name:        str           # HPO-resolved name (or query fallback)
+    query_name:          str           # original name from DDx/manual list
+    kg_name:             str           # PrimeKG-resolved disease name (or "")
+    hpo_score:           float         # hybrid score against HPO profile
+    kg_score:            float         # presence-only score against PrimeKG
+    combined_score:      float         # weighted combination
     inclusion:           float
     jaccard:             float
-    matched_symptoms:    list[str]      # HPO names confirmed by patient
-    contradicted:        list[str]      # HPO names patient explicitly denied
-                                        # that the disease REQUIRES (present list)
+    matched_symptoms:    list[str]     # HPO names confirmed by patient
+    contradicted:        list[str]     # HPO names patient explicitly denied
+                                      # that the disease REQUIRES (present list)
     fol_string:          str
-    askable:             list[dict]     # [{hpo_id, symptom_name, reason}]
-    source:              str            # "hpo", "kg", "both"
+    askable:             list[dict]    # [{hpo_id, symptom_name, reason}]
+    source:              str           # "hpo", "kg", "both"
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +154,63 @@ def compile_fol_string(
 
 
 # ---------------------------------------------------------------------------
+# Fuzzy KG symptom lookup
+# ---------------------------------------------------------------------------
+
+def _fuzzy_kg_symptom_lookup(
+    query_name: str,
+    kg_disease_symptoms: dict[str, set[str]],
+) -> set[str]:
+    """
+    Look up PrimeKG symptom data for a disease name.
+
+    Resolution:
+      1. Exact key match (query_name.lower())
+      2. Substring match against string keys (not x_id keys)
+      3. Token overlap (>= 1 shared word) against string keys
+    Returns empty set if nothing found.
+    """
+    key = query_name.lower().strip()
+
+    # 1. Exact
+    if key in kg_disease_symptoms:
+        return kg_disease_symptoms[key]
+
+    # Build candidate pool of KG name keys (exclude numeric/MONDO x_ids)
+    kg_names = {
+        k for k in kg_disease_symptoms
+        if not k.startswith("MONDO:") and not k.isdigit()
+        and not "_" in k
+    }
+
+    # 2. Substring
+    candidates = []
+    for kg_name in kg_names:
+        kn = kg_name.lower().strip()
+        if key in kn or kn in key:
+            candidates.append(kg_name)
+    if candidates:
+        best = max(candidates, key=len)
+        return kg_disease_symptoms[best]
+
+    # 3. Token overlap (>= 1 shared token)
+    query_tokens = set(key.split())
+    candidates = []
+    for kg_name in kg_names:
+        kn = kg_name.lower().strip()
+        kg_tokens = set(kn.split())
+        shared = query_tokens & kg_tokens
+        if len(shared) >= 1:
+            candidates.append((len(shared), len(kg_name), kg_name))
+    if candidates:
+        candidates.sort(key=lambda x: (-x[0], x[1]))
+        best = candidates[0][2]
+        return kg_disease_symptoms[best]
+
+    return set()
+
+
+# ---------------------------------------------------------------------------
 # Disease scoring from DDx output
 # ---------------------------------------------------------------------------
 
@@ -179,31 +238,33 @@ def score_ddx_diseases(
     from hpo_loader import hpo
     import numpy as np
 
-    # 1. Resolve diseases and collect profiles
+    # 1. Resolve diseases and collect profiles (HPO then KG fallback)
     resolved_diseases = []
     for name in disease_name_list:
         disease_id = hpo.resolve_disease(name)
-        if disease_id:
+        in_hpo = disease_id is not None
+
+        # Always try KG resolution for x_id (needed for KG symptom lookup and graph)
+        kg_xid = hpo.resolve_disease_kg(name)
+
+        if in_hpo:
             d_name = hpo.disease_name(disease_id)
             d_present = hpo.disease_present_ids(disease_id)
             d_absent = hpo.disease_absent_ids(disease_id)
-            resolved_diseases.append({
-                "query_name": name,
-                "disease_id": disease_id,
-                "disease_name": d_name,
-                "present_ids": d_present,
-                "absent_ids": d_absent,
-                "in_hpo": True
-            })
         else:
-            resolved_diseases.append({
-                "query_name": name,
-                "disease_id": "",
-                "disease_name": name,
-                "present_ids": set(),
-                "absent_ids": set(),
-                "in_hpo": False
-            })
+            d_name = name
+            d_present = set()
+            d_absent = set()
+
+        resolved_diseases.append({
+            "query_name": name,
+            "disease_id": disease_id or kg_xid or "",
+            "disease_name": d_name,
+            "present_ids": d_present,
+            "absent_ids": d_absent,
+            "in_hpo": in_hpo,
+            "kg_xid": kg_xid,
+        })
 
     # 2. Build Symptom Universe (all unique HPO IDs involved)
     symptom_universe_set = set(symptoms.present) | set(symptoms.absent)
@@ -215,7 +276,13 @@ def score_ddx_diseases(
     kg_disease_symptom_ids = {}
     if kg_disease_symptoms:
         for rd in resolved_diseases:
-            kg_syms_raw = kg_disease_symptoms.get(rd["query_name"].lower(), set())
+            kg_syms_raw = set()
+            # Try x_id lookup first
+            if rd.get("kg_xid") and rd["kg_xid"] in kg_disease_symptoms:
+                kg_syms_raw = kg_disease_symptoms[rd["kg_xid"]]
+            # Fallback: fuzzy name match
+            if not kg_syms_raw:
+                kg_syms_raw = _fuzzy_kg_symptom_lookup(rd["query_name"], kg_disease_symptoms)
             if kg_syms_raw:
                 kg_sids = hpo.kg_symptoms_to_ids(list(kg_syms_raw))
                 kg_disease_symptom_ids[rd["query_name"].lower()] = kg_sids
@@ -315,8 +382,8 @@ def score_ddx_diseases(
                         # Contradiction!
                         contradicted_names.append(hpo.symptom_name(sid))
             
-            # KG matching (if not in HPO, or in addition)
-            if not rd["in_hpo"] and kg_profile_size > 0:
+            # KG matching (applies to all diseases with KG data)
+            if kg_profile_size > 0:
                 a_val = A_KG[i, j]
                 if a_val != 0:
                     prod = v_val * a_val
@@ -336,9 +403,16 @@ def score_ddx_diseases(
             fol = f"[ ∅ ] ⇒ {d_name}"
             askable = []
 
+        # Resolve KG name from x_id
+        kg_display_name = ""
+        if rd.get("kg_xid"):
+            kg_display_name = hpo.kg_disease_name(rd["kg_xid"]) or ""
+
         results.append(DiseaseScore(
             disease_id=disease_id,
             disease_name=d_name,
+            query_name=rd["query_name"],
+            kg_name=kg_display_name,
             hpo_score=hpo_score_norm,
             kg_score=kg_score_norm,
             combined_score=combined,

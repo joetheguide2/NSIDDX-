@@ -38,8 +38,7 @@ KG_PATH          = HERE / "kg.feather"
 
 
 class RareDiseaseScanner:
-    def __init__(self, llm=None):
-        self.llm      = llm
+    def __init__(self):
         self._loaded  = False
 
         # Exposed for symbolic_engine.score_ddx_diseases() to consume
@@ -286,18 +285,7 @@ class RareDiseaseScanner:
                                 if disease_symptoms_raw else 0.0)
                 matching_names = matching_str[:10]
 
-            # ── LLM judge ──────────────────────────────────────────────
-            if self.llm:
-                judgment = self._llm_judge(
-                    case_summary, patient_symptoms,
-                    disease_name, disease_symptoms_raw,
-                    match["evidence_snippets"],
-                )
-            else:
-                judgment = {
-                    "judgment":  "uncertain",
-                    "reasoning": "LLM judge not configured",
-                }
+            judgment = {"judgment": "", "reasoning": ""}
 
             missing = [
                 s for s in disease_symptoms_raw
@@ -326,76 +314,10 @@ class RareDiseaseScanner:
 
         results.sort(key=lambda x: x["confidence"], reverse=True)
 
-        plausible_count = sum(1 for m in results if m["llm_judgment"] == "plausible")
-        uncertain_count = sum(1 for m in results if m["llm_judgment"] == "uncertain")
-
-        if plausible_count > 0:
-            scan_summary = (
-                f"Rare disease scan identified {plausible_count} "
-                f"potential match(es) worth considering"
-            )
-            if uncertain_count > 0:
-                scan_summary += f", plus {uncertain_count} uncertain match(es)"
-            scan_summary += "."
-        else:
-            scan_summary = (
-                "Rare disease scan found no strong matches. "
-                "No rare disease flags at this time."
-            )
-
         return {
             "rare_disease_matches": results,
-            "scan_summary":         scan_summary,
-            "plausible_count":      plausible_count,
-            "uncertain_count":      uncertain_count,
+            "scan_summary":         f"Found {len(results)} rare disease candidates.",
         }
-
-    # ------------------------------------------------------------------
-    # LLM judge (unchanged from v1.0)
-    # ------------------------------------------------------------------
-
-    def _llm_judge(
-        self, case_summary, patient_symptoms,
-        disease_name, disease_symptoms, evidence_snippets,
-    ):
-        from llm_client import simple_prompt
-        symptom_list        = "\n".join(f"- {s}" for s in sorted(disease_symptoms)[:30])
-        evidence            = "\n\n".join(
-            f"Snippet {i+1}: {s}" for i, s in enumerate(evidence_snippets)
-        )
-        patient_symptom_list = (
-            "\n".join(f"- {s}" for s in patient_symptoms)
-            if patient_symptoms else "None provided."
-        )
-        system_prompt = textwrap.dedent("""\
-            You are a clinical reasoning assistant evaluating whether a rare disease
-            is a plausible consideration for a doctor to flag. This is NOT a diagnosis.
-            Evaluate based on: 1. Symptom overlap 2. Clinical plausibility 3. Pattern match.
-            Output ONLY a JSON object with:
-            - "judgment": one of "plausible", "implausible", "uncertain"
-            - "reasoning": brief 1-2 sentence explanation
-            Default to "implausible" unless there is genuine clinical overlap.
-        """)
-        user_prompt = textwrap.dedent(f"""\
-            PATIENT CASE SUMMARY: {case_summary}
-            PATIENT SYMPTOMS: {patient_symptom_list}
-            RARE DISEASE: {disease_name}
-            DISEASE SYMPTOMS: {symptom_list}
-            RAG EVIDENCE: {evidence}
-            Is this rare disease a plausible consideration for the doctor to flag?
-        """)
-        try:
-            import re as _re
-            content = simple_prompt(system_prompt, user_prompt, max_tokens=512)
-            content = _re.sub(r"^```json\s*", "", content.strip())
-            content = _re.sub(r"\s*```$", "", content)
-            result  = json.loads(content)
-            return {
-                "judgment":  result.get("judgment", "uncertain"),
-                "reasoning": result.get("reasoning", ""),
-            }
-        except Exception as e:
-            return {"judgment": "uncertain", "reasoning": f"LLM judge failed: {e}"}
 
     def _get_drugs_for_disease(self, disease_name: str) -> dict:
         drugs            = self._disease_name_to_drugs.get(disease_name.lower(), [])
