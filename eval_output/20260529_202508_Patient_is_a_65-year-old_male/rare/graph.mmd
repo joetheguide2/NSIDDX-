@@ -1,0 +1,49 @@
+================================================================================
+```mermaid
+graph TD
+    Patient(("PATIENT CENTRIC NODE"))
+    HP_0001945["fever (HP:0001945)"]
+    HP_0031245["productive cough (HP:0031245)"]
+    HP_0002094["shortness of breath (HP:0002094)"]
+    HP_0100749["chest pain (HP:0100749)"]
+    HP_0002105["hemoptysis (HP:0002105)"]
+    HP_0006510["COPD (HP:0006510)"]
+    ORPHA_93126["Pauci-immune glomerulonephritis (ORPHA:93126)"]
+    ORPHA_47["X-linked agammaglobulinemia (ORPHA:47)"]
+    ORPHA_117["Behçet disease (ORPHA:117)"]
+    ORPHA_1163["Aspergillosis (ORPHA:1163)"]
+    19836["congenital anomaly of hepatic vein (19836)"]
+    Patient -->|presents| HP_0001945
+    Patient -->|presents| HP_0031245
+    Patient -->|presents| HP_0002094
+    Patient -->|has_history| HP_0006510
+    ORPHA_93126 -->|explains
+(w=2.638)| HP_0001945
+    ORPHA_93126 -->|explains
+(w=2.903)| HP_0002094
+    ORPHA_47 -->|explains
+(hpo)| HP_0001945
+    ORPHA_117 -->|explains
+(hpo)| HP_0001945
+    ORPHA_1163 -->|explains
+(w=2.638)| HP_0001945
+    ORPHA_1163 -->|explains
+(w=2.903)| HP_0002094
+    classDef present_symptom fill:#f44336,stroke:#b71c1c,stroke-width:2px,color:#fff;
+    classDef absent_symptom fill:#e0e0e0,stroke:#9e9e9e,stroke-width:1px,color:#757575,stroke-dasharray: 5 5;
+    classDef pmh_present fill:#2196f3,stroke:#0d47a1,stroke-width:2px,color:#fff;
+    classDef family_history fill:#9c27b0,stroke:#4a148c,stroke-width:2px,color:#fff;
+    classDef ddx_candidate fill:#4caf50,stroke:#1b5e20,stroke-width:3px,color:#fff;
+    class Patient core;
+    class HP_0001945 present_symptom;
+    class HP_0031245 present_symptom;
+    class HP_0002094 present_symptom;
+    class HP_0100749 absent_symptom;
+    class HP_0002105 absent_symptom;
+    class HP_0006510 pmh_present;
+    class ORPHA_93126 ddx_candidate;
+    class ORPHA_47 ddx_candidate;
+    class ORPHA_117 ddx_candidate;
+    class ORPHA_1163 ddx_candidate;
+    class 19836 ddx_candidate;
+```
