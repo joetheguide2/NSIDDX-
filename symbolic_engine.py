@@ -453,6 +453,183 @@ def score_ddx_diseases(
 
 
 # ---------------------------------------------------------------------------
+# All-disease ranking (for ddx_hpo / ddx_kg commands)
+# ---------------------------------------------------------------------------
+
+def rank_all_hpo_diseases(symptoms: SymptomSets) -> list[DiseaseScore]:
+    """
+    Score every disease in the HPO database against the patient symptom set.
+
+    Uses set operations (O(|profile|) per disease) instead of building a
+    dense N x 13000 matrix.  The math is identical to the matrix approach.
+
+    Returns list of DiseaseScore sorted by hpo_score descending.
+    """
+    from hpo_loader import hpo
+
+    present = symptoms.present
+    absent = symptoms.absent
+    confirmed = present | absent
+
+    results: list[DiseaseScore] = []
+    for disease_id in hpo._disease_to_symptoms:
+        d_name = hpo.disease_name(disease_id)
+        d_present = hpo.disease_present_ids(disease_id)
+        d_absent = hpo.disease_absent_ids(disease_id)
+
+        profile_size = len(d_present) + len(d_absent)
+        if profile_size == 0:
+            continue
+
+        # --- Matrix score (equivalent to V_p · A_HPO) ---
+        match_present = present & d_present                # 1 * 1
+        match_absent  = absent & d_absent                  # -1 * -1
+        contra_pa     = present & d_absent                 # 1 * -1
+        contra_ap     = absent & d_present                 # -1 * 1
+
+        raw = (len(match_present) + len(match_absent)
+               - len(contra_pa) - len(contra_ap))
+        hpo_score = round(raw / profile_size, 4)
+
+        # --- Hybrid score (present-only Inclusion+Jaccard) ---
+        if present and d_present:
+            inter = present & d_present
+            union = present | d_present
+            hpo_hybrid = round(
+                0.5 * len(inter) / len(present)
+                + 0.5 * len(inter) / len(union), 4
+            )
+        else:
+            hpo_hybrid = 0.0
+
+        # --- Matched / contradicted names ---
+        matched_names = [hpo.symptom_name(s) for s in sorted(match_present)]
+        contradicted_names = sorted(
+            hpo.symptom_name(s)
+            for s in (contra_pa | contra_ap)
+        )
+
+        fol = compile_fol_string(match_present, match_absent, d_name)
+        askable = hpo.askable_symptoms(disease_id, confirmed_hpo_ids=confirmed)
+
+        results.append(DiseaseScore(
+            disease_id=disease_id,
+            disease_name=d_name,
+            query_name=d_name,
+            kg_name="",
+            hpo_score=hpo_score,
+            kg_score=0.0,
+            hpo_hybrid=hpo_hybrid,
+            kg_hybrid=0.0,
+            inclusion=0.0,
+            jaccard=0.0,
+            matched_symptoms=matched_names,
+            contradicted=contradicted_names,
+            fol_string=fol,
+            askable=askable,
+            source="hpo",
+        ))
+
+    results.sort(key=lambda x: x.hpo_score, reverse=True)
+    return results
+
+
+def rank_all_kg_diseases(
+    symptoms: SymptomSets,
+    kg_disease_symptoms: dict[str, set[str]],
+) -> list[DiseaseScore]:
+    """
+    Score every disease in PrimeKG against the patient symptom set.
+
+    Iterates over MONDO-id keys in *kg_disease_symptoms* (raw PrimeKG
+    symptom-name strings), bridges them to HPO IDs, and computes the
+    KG matrix + hybrid scores.
+
+    Returns list of DiseaseScore sorted by kg_score descending.
+    """
+    from hpo_loader import hpo
+
+    present = symptoms.present
+    absent = symptoms.absent
+    confirmed = present | absent
+
+    # Isolate x_id keys (numeric or underscore-delimited IDs) — skip duplicate
+    # lowercase disease-name keys.  Logic mirrors _fuzzy_kg_symptom_lookup.
+    id_keys = sorted(
+        k for k in kg_disease_symptoms
+        if k.isdigit() or k.startswith("MONDO:") or "_" in k
+    )
+
+    results: list[DiseaseScore] = []
+    for x_id in id_keys:
+        raw_strings = kg_disease_symptoms[x_id]
+        if not raw_strings:
+            continue
+
+        # Bridge PrimeKG symptom strings -> HPO IDs
+        kg_ids = hpo.kg_symptoms_to_ids(list(raw_strings))
+        if not kg_ids:
+            continue
+
+        # --- Matrix score (PrimeKG has no -1 entries) ---
+        match_present = present & kg_ids      # 1 * 1
+        contra_absent = absent & kg_ids       # -1 * 1   (patient denies but KG links it)
+        raw = len(match_present) - len(contra_absent)
+        kg_score = round(raw / len(kg_ids), 4)
+
+        # --- Hybrid score (present-only Inclusion+Jaccard) ---
+        if present:
+            inter = present & kg_ids
+            union = present | kg_ids
+            kg_hybrid = round(
+                0.5 * len(inter) / len(present)
+                + 0.5 * len(inter) / len(union), 4
+            )
+        else:
+            kg_hybrid = 0.0
+
+        # --- Matched / contradicted names ---
+        matched_names = [hpo.symptom_name(s) for s in sorted(match_present)]
+        contradicted_names = [hpo.symptom_name(s) for s in sorted(contra_absent)]
+
+        d_name = hpo.kg_disease_name(x_id) or x_id
+        fol = compile_fol_string(match_present, set(), d_name)
+
+        # Look up HPO disease ID if available (for askable)
+        hpo_disease_id = None
+        for hpo_did in hpo._disease_to_symptoms:
+            if hpo.disease_name(hpo_did).lower() == d_name.lower():
+                hpo_disease_id = hpo_did
+                break
+        askable = (
+            hpo.askable_symptoms(hpo_disease_id, confirmed_hpo_ids=confirmed)
+            if hpo_disease_id
+            else []
+        )
+
+        results.append(DiseaseScore(
+            disease_id=x_id,
+            disease_name=d_name,
+            query_name=d_name,
+            kg_name=d_name,
+            hpo_score=0.0,
+            kg_score=kg_score,
+            hpo_hybrid=0.0,
+            kg_hybrid=kg_hybrid,
+            inclusion=0.0,
+            jaccard=0.0,
+            matched_symptoms=matched_names,
+            contradicted=contradicted_names,
+            fol_string=fol,
+            askable=askable,
+            source="kg",
+        ))
+
+    results.sort(key=lambda x: x.kg_score, reverse=True)
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Askable symptom list across multiple candidate diseases
 # ---------------------------------------------------------------------------
 

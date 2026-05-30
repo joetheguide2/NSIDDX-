@@ -235,6 +235,10 @@ def show_help():
       /ddx                         Generate differential diagnosis
       /extract_symptoms            Extract + HPO-resolve symptoms (present & absent)
       /score                       Run symbolic scoring on DDx diseases
+      /ddx_hpo                     Rank ALL HPO diseases — top 5 by hybrid score
+      /ddx_hpo_matrix              Rank ALL HPO diseases — top 5 by matrix score
+      /ddx_kg                      Rank ALL PrimeKG diseases — top 5 by hybrid score
+      /ddx_kg_matrix               Rank ALL PrimeKG diseases — top 5 by matrix score
       /fol [disease_name]          Render FOL string for current symptoms + disease
       /llm_fol                     Ask LLM to generate FOL per diagnosis from DDx text
       /extract_fol                 Extract symptoms via MedSpacy + FOL per diagnosis from DDx
@@ -737,6 +741,110 @@ def cmd_score_rare():
     _display_scores(scores, current_syms)
 
 
+def _display_hybrid_ranking(scores, source_label, hybrid_attr):
+    """Display top 5 by hybrid score from an all-disease ranking."""
+    top5 = sorted(scores, key=lambda x: getattr(x, hybrid_attr), reverse=True)[:5]
+
+    print(f"\n=== Top 5 by {source_label} Hybrid Score ===")
+    print(f"{'Rank':<5} {'Disease':<42} {'Score':<7} {'Matched':<8} {'Contradicted'}")
+    print("-" * 75)
+    for i, s in enumerate(top5, 1):
+        hc = getattr(s, hybrid_attr)
+        print(f" {i:<3}  {s.disease_name[:40]:<42} {hc:<7.3f} {len(s.matched_symptoms):<8} {len(s.contradicted)}")
+
+
+def _display_matrix_ranking(scores, source_label, matrix_attr):
+    """Display top 5 by matrix score from an all-disease ranking."""
+    print(f"\n=== Top 5 by {source_label} Matrix Score ===")
+    print(f"{'Rank':<5} {'Disease':<42} {'Score':<7} {'Matched':<8} {'Contradicted'}")
+    print("-" * 75)
+    for i, s in enumerate(scores[:5], 1):
+        mc = getattr(s, matrix_attr)
+        print(f" {i:<3}  {s.disease_name[:40]:<42} {mc:<7.3f} {len(s.matched_symptoms):<8} {len(s.contradicted)}")
+
+
+def _hpo_scoring_preamble():
+    """Common setup for ddx_hpo and ddx_hpo_matrix.  Returns (SymptomSets, list[DiseaseScore]) or None."""
+    from symbolic_engine import rank_all_hpo_diseases, SymptomSets
+    if not state.patient_hpo_ids and not state.absent_hpo_ids:
+        print("No patient symptoms available. Run /extract_symptoms or /add_symptom first.")
+        return None
+    current_syms = SymptomSets(present=state.patient_hpo_ids, absent=state.absent_hpo_ids)
+    scores = rank_all_hpo_diseases(current_syms)
+    if not scores:
+        print("No diseases scored.")
+        return None
+    return current_syms, scores
+
+
+def _kg_scoring_preamble():
+    """Common setup for ddx_kg and ddx_kg_matrix.  Returns (SymptomSets, list[DiseaseScore]) or None."""
+    from symbolic_engine import rank_all_kg_diseases, SymptomSets
+    if not state.patient_hpo_ids and not state.absent_hpo_ids:
+        print("No patient symptoms available. Run /extract_symptoms or /add_symptom first.")
+        return None
+    try:
+        from scanner import scanner
+        scanner._load()
+        if not scanner._loaded:
+            print("PrimeKG data not available.")
+            return None
+        kg_syms = {k: set(v) for k, v in scanner.disease_symptoms.items()}
+    except Exception as e:
+        print(f"Failed to load PrimeKG data: {e}")
+        return None
+    current_syms = SymptomSets(present=state.patient_hpo_ids, absent=state.absent_hpo_ids)
+    scores = rank_all_kg_diseases(current_syms, kg_syms)
+    if not scores:
+        print("No diseases scored.")
+        return None
+    return current_syms, scores
+
+
+def cmd_ddx_hpo(args):
+    """Rank all HPO diseases — top 5 by hybrid score."""
+    preamble = _hpo_scoring_preamble()
+    if preamble is None:
+        return
+    _current_syms, scores = preamble
+    state.symbolic_scores = sorted(scores, key=lambda x: x.hpo_hybrid, reverse=True)
+    _display_hybrid_ranking(state.symbolic_scores, "HPO", "hpo_hybrid")
+    print(f"\n({len(scores):,} diseases scored from HPO database)")
+
+
+def cmd_ddx_hpo_matrix(args):
+    """Rank all HPO diseases — top 5 by matrix score."""
+    preamble = _hpo_scoring_preamble()
+    if preamble is None:
+        return
+    _current_syms, scores = preamble
+    state.symbolic_scores = scores  # already sorted by hpo_score
+    _display_matrix_ranking(state.symbolic_scores, "HPO", "hpo_score")
+    print(f"\n({len(scores):,} diseases scored from HPO database)")
+
+
+def cmd_ddx_kg(args):
+    """Rank all PrimeKG diseases — top 5 by hybrid score."""
+    preamble = _kg_scoring_preamble()
+    if preamble is None:
+        return
+    _current_syms, scores = preamble
+    state.symbolic_scores = sorted(scores, key=lambda x: x.kg_hybrid, reverse=True)
+    _display_hybrid_ranking(state.symbolic_scores, "KG", "kg_hybrid")
+    print(f"\n({len(scores):,} diseases scored from PrimeKG database)")
+
+
+def cmd_ddx_kg_matrix(args):
+    """Rank all PrimeKG diseases — top 5 by matrix score."""
+    preamble = _kg_scoring_preamble()
+    if preamble is None:
+        return
+    _current_syms, scores = preamble
+    state.symbolic_scores = scores  # already sorted by kg_score
+    _display_matrix_ranking(state.symbolic_scores, "KG", "kg_score")
+    print(f"\n({len(scores):,} diseases scored from PrimeKG database)")
+
+
 def cmd_adj_score(args):
     """
     Runs adjacency matrix-based scoring using the graph engine.
@@ -1148,6 +1256,10 @@ COMMANDS = {
     "/ddx":                   lambda a: cmd_ddx(),
     "/extract_symptoms":      lambda a: cmd_extract_graph(a),
     "/score":                 lambda a: cmd_score(a),
+    "/ddx_hpo":               lambda a: cmd_ddx_hpo(a),
+    "/ddx_hpo_matrix":        lambda a: cmd_ddx_hpo_matrix(a),
+    "/ddx_kg":                lambda a: cmd_ddx_kg(a),
+    "/ddx_kg_matrix":         lambda a: cmd_ddx_kg_matrix(a),
     "/score_rare":            lambda a: cmd_score_rare(),
     "/fol":                   lambda a: cmd_fol(a),
     "/llm_fol":               lambda a: cmd_llm_fol(a),
