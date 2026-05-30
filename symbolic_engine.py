@@ -5,7 +5,7 @@ Core math and logic layer for NSIDDx+.
 
 Responsibilities:
   1. compute_hybrid_score()   — HPO-ID-level hybrid support score
-  2. compute_kg_score()       — PrimeKG presence-only score (alternate signal)
+  2. compute_kg_score()       — PrimeKG hybrid score (same formula)
   3. compile_fol_string()     — human-readable FOL implication string
   4. score_ddx_diseases()     — score a list of disease names from DDx output
   5. generate_askable_list()  — ranked clarifying questions across top diseases
@@ -41,14 +41,15 @@ class DiseaseScore:
     disease_name:        str           # HPO-resolved name (or query fallback)
     query_name:          str           # original name from DDx/manual list
     kg_name:             str           # PrimeKG-resolved disease name (or "")
-    hpo_score:           float         # hybrid score against HPO profile
-    kg_score:            float         # presence-only score against PrimeKG
-    combined_score:      float         # weighted combination
+    hpo_score:           float         # matrix score against HPO profile [-1, 1]
+    kg_score:            float         # matrix score against PrimeKG [-1, 1]
+    hpo_hybrid:          float         # hybrid score against HPO profile [0, 1]
+    kg_hybrid:           float         # hybrid score against PrimeKG [0, 1]
     inclusion:           float
     jaccard:             float
     matched_symptoms:    list[str]     # HPO names confirmed by patient
     contradicted:        list[str]     # HPO names patient explicitly denied
-                                      # that the disease REQUIRES (present list)
+                                       # that the disease REQUIRES (present list)
     fol_string:          str
     askable:             list[dict]    # [{hpo_id, symptom_name, reason}]
     source:              str           # "hpo", "kg", "both"
@@ -82,18 +83,20 @@ def compute_kg_score(
     disease_kg_symptoms: set[str],
 ) -> dict:
     """
-    PrimeKG presence-only score.
+    PrimeKG hybrid score using the same formula as HPO hybrid_score:
 
-    PrimeKG only has disease_phenotype_positive relations, so we use
-    inclusion only (not Jaccard) — penalising by missing symptoms would
-    be unfair when the data source doesn't encode them.
+    Score(A, B) = 0.5 * Inclusion(A,B) + 0.5 * Jaccard(A,B)
+
+    where A = patient_present (HPO IDs), B = disease KG symptoms (bridged to HPO IDs).
+
+    Inclusion = |A∩B| / |A|   — fraction of patient symptoms explained
+    Jaccard   = |A∩B| / |A∪B| — overlap relative to combined set
 
     kg_symptom strings (PrimeKG y_name) are bridged to HPO IDs first.
     Unresolvable strings are dropped from B.
 
-    Score = |A∩B| / |B|   (what fraction of KG disease symptoms does patient have)
-
-    Returns {score, intersection_ids, intersection_names, b_size, b_resolved}
+    Returns {score, inclusion, jaccard, intersection_ids, intersection_names,
+             a_size, b_size, b_resolved}
     """
     from hpo_loader import hpo
 
@@ -101,17 +104,25 @@ def compute_kg_score(
     B = hpo.kg_symptoms_to_ids(list(disease_kg_symptoms))
     A = patient_present
 
-    if not B:
-        return {"score": 0.0, "intersection_ids": [], "intersection_names": [],
-                "b_size": 0, "b_resolved": 0}
+    if not A or not B:
+        return {"score": 0.0, "inclusion": 0.0, "jaccard": 0.0,
+                "intersection_ids": [], "intersection_names": [],
+                "a_size": len(A), "b_size": len(disease_kg_symptoms),
+                "b_resolved": len(B)}
 
     intersection = A & B
-    score = round(len(intersection) / len(B), 4)
+    union = A | B
+    inclusion = len(intersection) / len(A)
+    jaccard = len(intersection) / len(union)
+    score = round(0.5 * inclusion + 0.5 * jaccard, 4)
 
     return {
         "score":              score,
+        "inclusion":          round(inclusion, 4),
+        "jaccard":            round(jaccard, 4),
         "intersection_ids":   sorted(intersection),
         "intersection_names": [hpo.symptom_name(h) for h in sorted(intersection)],
+        "a_size":             len(A),
         "b_size":             len(disease_kg_symptoms),
         "b_resolved":         len(B),
     }
@@ -218,8 +229,6 @@ def score_ddx_diseases(
     symptoms: SymptomSets,
     disease_name_list: list[str],
     kg_disease_symptoms: dict[str, set[str]] | None = None,
-    hpo_weight: float = 0.6,
-    kg_weight:  float = 0.4,
 ) -> list[DiseaseScore]:
     """
     Given extracted symptom sets and a list of disease name strings
@@ -233,7 +242,7 @@ def score_ddx_diseases(
       - A is the disease adjacency matrix (1 for expected present, -1 for expected absent, 0 otherwise)
       - S is the resulting disease scoring vector
 
-    Returns list of DiseaseScore sorted by combined_score descending.
+    Returns list of DiseaseScore sorted by hpo_score (descending).
     """
     from hpo_loader import hpo
     import numpy as np
@@ -355,8 +364,21 @@ def score_ddx_diseases(
         else:
             source = "none"
 
-        # Combined score
-        combined = round(hpo_weight * hpo_score_norm + kg_weight * kg_score_norm, 4)
+        # Hybrid scores (Inclusion+Jaccard, always 0-1, present-only)
+        A = symptoms.present
+        if rd["in_hpo"] and A:
+            B = rd["present_ids"]
+            inter = A & B
+            union = A | B
+            hpo_hybrid = round(0.5 * len(inter)/len(A) + 0.5 * len(inter)/len(union), 4) if union else 0.0
+        else:
+            hpo_hybrid = 0.0
+        if kg_sids and A:
+            inter = A & kg_sids
+            union = A | kg_sids
+            kg_hybrid = round(0.5 * len(inter)/len(A) + 0.5 * len(inter)/len(union), 4) if union else 0.0
+        else:
+            kg_hybrid = 0.0
 
         # Matched and Contradicted symptoms
         matched_names = []
@@ -415,7 +437,8 @@ def score_ddx_diseases(
             kg_name=kg_display_name,
             hpo_score=hpo_score_norm,
             kg_score=kg_score_norm,
-            combined_score=combined,
+            hpo_hybrid=hpo_hybrid,
+            kg_hybrid=kg_hybrid,
             inclusion=0.0,
             jaccard=0.0,
             matched_symptoms=sorted(list(set(matched_names))),
@@ -425,7 +448,7 @@ def score_ddx_diseases(
             source=source
         ))
 
-    results.sort(key=lambda x: x.combined_score, reverse=True)
+    results.sort(key=lambda x: (x.hpo_score, x.kg_score), reverse=True)
     return results
 
 

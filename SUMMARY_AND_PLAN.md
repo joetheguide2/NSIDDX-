@@ -87,10 +87,10 @@ Implements the proposal's **hybrid support score formula** and **FOL compilation
 
 - `score_ddx_diseases(symptoms: SymptomSets, disease_name_list: list[str], kg_disease_symptoms: dict)`
   - Parses disease names from LLM DDx output → resolves each to HPO disease ID
-  - Computes both HPO and KG scores (default 60% HPO weight, 40% KG weight)
+  - Computes **4 scores:** matrix HPO (adjacency, [-1,1]), matrix KG (adjacency, [-1,1]), hybrid HPO (Inclusion+Jaccard, [0,1]), hybrid KG (Inclusion+Jaccard, [0,1])
   - **Flags contradictions:** patient denied a symptom that is required (present list) by the disease → weakens confidence
   - Generates FOL string per disease (uses matched + supporting-absent symptoms)
-  - Returns list of `DiseaseScore` objects sorted by combined_score descending
+  - Returns list of `DiseaseScore` objects sorted by matrix hpo_score descending
 
 - `generate_askable_list(disease_scores: list[DiseaseScore], confirmed_hpo_ids: set[str])`
   - Across top 5 diseases, pulls askable symptoms from HPO profiles

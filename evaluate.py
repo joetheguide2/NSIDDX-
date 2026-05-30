@@ -107,8 +107,11 @@ def run_eval(case_summary: str, output_root: Path = Path("eval_output")):
     capture_and_save(cmd_score, ddx_dir / "score_output.txt", [])
     if state.symbolic_scores:
         (ddx_dir / "scores.json").write_text(json.dumps([
-            {"disease": s.disease_name, "hpo": round(s.hpo_score, 3),
-             "kg": round(s.kg_score, 3), "combined": round(s.combined_score, 3),
+            {"disease": s.disease_name,
+             "hpo_matrix": round(s.hpo_score, 3),
+             "kg_matrix": round(s.kg_score, 3),
+             "hpo_hybrid": round(s.hpo_hybrid, 3),
+             "kg_hybrid": round(s.kg_hybrid, 3),
              "source": s.source}
             for s in state.symbolic_scores
         ], indent=2))
@@ -145,8 +148,11 @@ def run_eval(case_summary: str, output_root: Path = Path("eval_output")):
     capture_and_save(cmd_score_rare, rare_dir / "score_output.txt")
     if state.symbolic_scores:
         (rare_dir / "scores.json").write_text(json.dumps([
-            {"disease": s.disease_name, "hpo": round(s.hpo_score, 3),
-             "kg": round(s.kg_score, 3), "combined": round(s.combined_score, 3),
+            {"disease": s.disease_name,
+             "hpo_matrix": round(s.hpo_score, 3),
+             "kg_matrix": round(s.kg_score, 3),
+             "hpo_hybrid": round(s.hpo_hybrid, 3),
+             "kg_hybrid": round(s.kg_hybrid, 3),
              "source": s.source}
             for s in state.symbolic_scores
         ], indent=2))
@@ -174,7 +180,8 @@ def run_eval(case_summary: str, output_root: Path = Path("eval_output")):
         for s in ddx_scores[:5]:
             summary_lines.append(
                 f"  {s.disease_name:50s} "
-                f"HPO={s.hpo_score:.3f}  KG={s.kg_score:.3f}  Comb={s.combined_score:.3f}"
+                f"HPO_m={s.hpo_score:.3f}  KG_m={s.kg_score:.3f}  "
+                f"HPO_h={s.hpo_hybrid:.3f}  KG_h={s.kg_hybrid:.3f}"
             )
     summary_lines.append("")
     summary_lines.append("Top 5 Rare scores:")
@@ -182,7 +189,8 @@ def run_eval(case_summary: str, output_root: Path = Path("eval_output")):
         for s in rare_scores[:5]:
             summary_lines.append(
                 f"  {s.disease_name:50s} "
-                f"HPO={s.hpo_score:.3f}  KG={s.kg_score:.3f}  Comb={s.combined_score:.3f}"
+                f"HPO_m={s.hpo_score:.3f}  KG_m={s.kg_score:.3f}  "
+                f"HPO_h={s.hpo_hybrid:.3f}  KG_h={s.kg_hybrid:.3f}"
             )
 
     (case_dir / "summary.txt").write_text("\n".join(summary_lines))

@@ -1,20 +1,18 @@
 """
-scanner.py — NSIDDx+ v2.0
+scanner.py — NSIDDx+ v2.1
 ===========================
-Changes from v1.0:
+Changes from v2.0:
+  - compute_kg_score() now uses the hybrid formula (Inclusion+Jaccard)
+    matching HPO hybrid_score, instead of inclusion-only
+  - The hpo_kg_score field reflects this hybrid score
+
+v2.0 changes:
   - overlap_score replaced with symbolic_engine.compute_kg_score()
-    (presence-only HPO-ID-level scoring via PrimeKG name bridge)
   - patient_symptoms passed as HPO canonical names (from hpo_loader)
-    so PrimeKG string matching is ID-bridged, not raw string
-  - disease_symptoms dedup via hpo.kg_symptoms_to_ids() happens in
-    compute_kg_score — scanner itself stays clean
-  - _build_disease_symptoms_index now also builds _disease_hpo_ids
-    (set[str] of HPO IDs per MONDO ID) for direct set ops
+  - _build_disease_symptoms_index builds both string and HPO ID indices
   - scan() result dict adds hpo_kg_score field alongside confidence
 
-NOTE: MONDO IDs and PrimeKG logic are unchanged — this is deliberate.
-The FAISS retrieval and UMLS->MONDO bridge are kept as-is.
-Only the scoring layer is replaced.
+NOTE: MONDO IDs and PrimeKG logic are unchanged.
 """
 
 import json
@@ -241,11 +239,9 @@ class RareDiseaseScanner:
           available (hpo.symptom_name(hid) for hid in state.patient_hpo_ids),
           otherwise falls back to raw strings from state.patient_symptoms.
 
-        Scoring change from v1.0:
-          Old: overlap_score = len(matching) / len(disease_symptoms)
-               (inclusion from disease side, string matching)
-          New: hpo_kg_score from symbolic_engine.compute_kg_score()
-               (presence-only, HPO-ID-level, using PrimeKG name bridge)
+        Scoring:
+          hpo_kg_score from symbolic_engine.compute_kg_score()
+          (hybrid Inclusion+Jaccard, HPO-ID-level, using PrimeKG name bridge)
         """
         self._load()
 

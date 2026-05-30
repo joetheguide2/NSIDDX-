@@ -117,9 +117,10 @@ class DiseaseScore:
     disease_name:   str      # HPO-resolved name (or query fallback)
     query_name:     str      # original name from DDx/manual list
     kg_name:        str      # PrimeKG-resolved name (or "")
-    hpo_score:      float    # hybrid score against HPO profile
-    kg_score:       float    # presence-only score against PrimeKG
-    combined_score: float    # hpo_weight * hpo_score + kg_weight * kg_score
+    hpo_score:      float    # matrix score against HPO profile [-1, 1]
+    kg_score:       float    # matrix score against PrimeKG [-1, 1]
+    hpo_hybrid:     float    # hybrid score against HPO profile [0, 1]
+    kg_hybrid:      float    # hybrid score against PrimeKG [0, 1]
     inclusion:      float    # |A∩B| / |A|
     jaccard:        float    # |A∩B| / |A∪B|
     matched_symptoms:  list[str]
@@ -131,7 +132,10 @@ class DiseaseScore:
 ]
 
 Each disease in the DDx list gets one `DiseaseScore`. The `source` field
-indicates which knowledge source contributed data to the combined score.
+indicates which knowledge source contributed data to the score. The matrix
+scores (`hpo_score`, `kg_score`) incorporate both present and absent symptoms
+and range $[-1, 1]$. The hybrid scores (`hpo_hybrid`, `kg_hybrid`) use only
+present symptoms with an Inclusion+Jaccard formula and range $[0, 1]$.
 
 = Disease Name Resolution
 
@@ -213,73 +217,72 @@ $A_("KG")$ contains only +1 entries. There is no negative signal from KG.
 
 = Score Computations
 
-== HPO Hybrid Score
+== Matrix Scores (Primary)
 
-#mathdef("HPO Hybrid Score")[
+The `score_ddx_diseases()` pipeline computes two _matrix scores_ via adjacency
+matrix multiplication:
+
+#mathdef("HPO Matrix Score")[
   $"HPOscore"_j = (sum_i V_p[i] times A_("HPO")[i, j]) / max(1, |p_j|)$
 
-  This collapses to an inclusion-jaccard hybrid. For a disease with only
-  present symptoms and no absent ones, this is equivalent to:
-
-  $"score" = 0.5 times "Inclusion"(A, B) + 0.5 times "Jaccard"(A, B)$
-
-  where:
-  - $"Inclusion" = |A ∩ B| / |A|$ — how much of the patient's presentation is
-    explained by this disease
-  - $"Jaccard" = |A ∩ B| / |A ∪ B|$ — how complete the presentation is vs the
-    full disease profile
-  - $A$ = patient present HPO IDs, $B$ = disease present HPO IDs
+  where $|p_j|$ is the number of symptoms in the HPO profile
+  (present + absent). Range $[-1, 1]$.
 
   The -1 entries from absent symptoms penalise: if the patient has a symptom
   that the disease profile lists as absent (or vice versa), the product
-  $V_p[i] times A_("HPO")[i, j] = -1$, which reduces the raw sum.
+  $V_p[i] times A_("HPO")[i, j] = -1$, reducing the raw sum. Conversely, if the
+  patient denies a symptom and the disease also lists it as absent, the product
+  is $+1$, supporting the diagnosis.
 ]
 
-The `hybrid_score()` method in `HPOData` (`hpo_loader.py:494`) computes this
-directly using set operations as a standalone function, while the matrix
-formulation in `score_ddx_diseases()` extends it to handle the absent-absent
-support case (patient denied a symptom → $V_p[i] = -1$, disease lists it as
-absent → $A[i, j] = -1$, product = +1, contributing positively).
-
-== PrimeKG Score
-
-#mathdef("PrimeKG Presence-Only Score")[
+#mathdef("KG Matrix Score")[
   $"KGscore"_j = (sum_i V_p[i] times A_("KG")[i, j]) / max(1, |B_j|)$
 
   where $B_j$ is the set of HPO IDs the disease's PrimeKG phenotypes resolve
   to. Since $A_("KG")$ has only +1 entries, only present patient symptoms
   (+1 $times$ +1 = +1) contribute positively. Absent symptoms
   (-1 $times$ +1 = -1) penalise, but this is often spurious because
-  PrimeKG doesn't encode full profiles.
-
-  A separate _pure inclusion_ score also exists:
-
-  $"pureKG" = |A ∩ B| / |B|$
-
-  This is used by the scanner's `compute_kg_score()` and represents the
-  fraction of the disease's KG phenotype set that the patient matches,
-  ignoring absent penalties entirely. It avoids penalising common diseases
-  whose KG profiles are noisy or incomplete.
+  PrimeKG doesn't encode full profiles. Range $[-1, 1]$.
 ]
 
-The adjacency-matrix KG score ($S_("KG")$) is profile-normalised, while
-`compute_kg_score()` uses the simpler inclusion-only form.
+== Hybrid Scores (Secondary)
 
-== Combined Score
+Alongside the matrix scores, the pipeline also computes a _hybrid score_ for
+both data sources using the Inclusion+Jaccard formula. This formula uses only
+the patient's _present_ symptoms (not absent) and measures how well the
+disease's phenotype profile explains them.
 
-#mathdef("Combined Score")[
-  $"Combined"_j = w_H times "HPOscore"_j + w_K times "KGscore"_j$
+#mathdef("HPO Hybrid Score")[
+  $"HPOhybrid" = 0.5 times "Inclusion"(A, B) + 0.5 times "Jaccard"(A, B)$
 
-  where default weights are:
-  - $w_H = 0.6$ (HPO weight)
-  - $w_K = 0.4$ (PrimeKG weight)
-
-  These weights are configurable via the `score_ddx_diseases()` parameters.
-  The combined score inherits the $[-1, +1]$ range of its components.
+  where:
+  - $"Inclusion" = |A ∩ B| / |A|$ — fraction of the patient's symptoms
+    explained by this disease
+  - $"Jaccard" = |A ∩ B| / |A ∪ B|$ — overlap relative to the combined
+    patient + disease symptom set
+  - $A$ = patient present HPO IDs (confirmed present set)
+  - $B$ = disease's HPO `present` symptom list (canonical profile)
 ]
 
-A disease with only KG data has $"HPOscore" = 0$ (so combined = $0.6 times "HPOscore"$).
-A disease with only HPO data has $"KGscore" = 0$ (so combined = $0.4 times "KGscore"$).
+#mathdef("KG Hybrid Score")[
+  $"KGhybrid" = 0.5 times "Inclusion"(A, B) + 0.5 times "Jaccard"(A, B)$
+
+  where:
+  - $A$ = patient present HPO IDs
+  - $B$ = PrimeKG phenotype strings bridged to HPO IDs
+    (via `kg_symptoms_to_ids()`)
+]
+
+Key properties of the hybrid scores:
+- *Range*: always $[0, 1]$ — never negative
+- *No absent penalty*: only the patient's present symptoms factor in
+- *Jaccard smoothing*: prevents a single shared symptom from dominating
+  (a disease with one matching rare symptom out of two total scores higher
+  than a match on one of twenty)
+
+These scores are included in the output for interpretability, giving a
+"best case" view of fit alongside the matrix scores which factor in
+contradictions.
 
 == Source Tagging
 
@@ -352,9 +355,14 @@ using FAISS vector similarity:
    overlap (inclusion from disease side: matching strings / total phenotype
    strings).
 
+`compute_kg_score()` uses the same hybrid inclusion+jaccard formula described
+in the Hybrid Scores section above. This is the same formula used by
+`HPOData.hybrid_score()` for HPO profiles.
+
 The scanner's `hpo_kg_score` is a separate channel from the
 `score_ddx_diseases()` pipeline. When `/score_rare` is run, it feeds the
-scanner's disease names through the same matrix scoring pipeline.
+scanner's disease names through the same matrix scoring pipeline, producing
+all four scores (matrix HPO, matrix KG, hybrid HPO, hybrid KG).
 
 = Askable Symptoms
 
@@ -408,17 +416,17 @@ Disease List (from LLM DDx / scan / manual)
 │  S_KG  = V_p · A_KG                                 │
 │                                                     │
 │  Normalise by profile size                          │
-│  Combine: w_H * HPOscore + w_K * KGscore            │
+│  Compute hybrid scores (Inclusion+Jaccard)          │
 │  Compute matched/contradicted lists                 │
 │  Compile FOL string                                 │
 │  Collect askable symptoms                           │
 │                                                     │
-│  Return list[DiseaseScore] sorted by combined       │
+│  Return list[DiseaseScore] sorted by matrix hpo     │
 └────────────────────────────────────────────────────┘
     |
     v
 _display_scores(scores)
-    ├── Ranked table (rank, query_name, HPO, KG, Comb, Source)
+    ├── Ranked table (rank, query_name, HPO_m, KG_m, HPO_h, KG_h, Source)
     ├── Resolution sub-lines (HPO→, KG→) when name differs
     └── Top-3 FOL strings
 ```
@@ -447,9 +455,10 @@ and a Mermaid diagram.
    to HPO IDs by matching against the inverted `id_to_symptom` map. There
    is no MedEmbed embedding used to link symptoms across the two sources.
 
-2. *PrimeKG scoring is present-only*: No Jaccard component. PrimeKG's
-   `disease_phenotype_positive` doesn't encode full symptom profiles, so
-   penalising by missing symptoms would be unfair.
+2. *PrimeKG hybrid scoring*: PrimeKG's `disease_phenotype_positive` doesn't
+   encode full symptom profiles. The hybrid score uses Inclusion+Jaccard
+   (present-only), while the matrix score includes absent penalties from the
+   patient vector. Both are displayed for comparison.
 
 3. *KG disease ID selection favours phenotype count*: When multiple x_ids
    map to the same canonical disease name, the one with the most
@@ -463,16 +472,16 @@ and a Mermaid diagram.
    through the full matrix pipeline, giving a consistent comparison with
    the DDx results.
 
-5. *Weights favour HPO*: Default $w_H = 0.6$, $w_K = 0.4$ reflects HPO's
-   higher data quality (curated profiles with present + absent lists) versus
-   PrimeKG's noisy phenotype edges.
+5. *No combined score*: The pipeline no longer computes a weighted combined
+   score. Matrix and hybrid scores are displayed independently for full
+   transparency, letting the clinician weigh both signals.
 
 = Limitations
 
 - Common diseases (pneumonia, pharyngitis) often have zero or noisy
   `disease_phenotype_positive` rows in PrimeKG. Their KG score is 0, and
-  they may not be in HPO at all, producing a combined score of 0. This is
-  acceptable — the common DDx is handled by the LLM and clinical judgment.
+  they may not be in HPO at all, producing zero scores. This is acceptable —
+  the common DDx is handled by the LLM and clinical judgment.
 - The token-overlap fallback in KG disease name resolution can pick wrong
   matches when names share common words (e.g., "Parvovirus B19" matched to
   "ear infection" via the token "B19" → "19").

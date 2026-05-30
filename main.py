@@ -189,7 +189,7 @@ def _parse_disease_names_from_ddx(ddx_text: str) -> list[str]:
     # Format 1: "- Diagnosis: <name>" or "**Diagnosis:** <name>"
     for line in ddx_text.split('\n'):
         if 'diagnosis:' in line.lower():
-            parts = line.split(':', 1)
+            parts = line.rsplit(':', 1)
             if len(parts) > 1:
                 cand = parts[1].replace('**', '').strip()
                 if cand and len(cand) > 3:
@@ -465,21 +465,22 @@ def cmd_ddx():
 
 def _display_scores(scores, current_syms=None):
     """Display ranked score table and top FOL strings."""
-    print(f"{'Rank':<5} {'Disease (query)':<47} {'HPO':<6} {'KG':<6} {'Comb':<5} {'Source'}")
-    print("-" * 80)
+    print(f"{'Rank':<5} {'Disease (query)':<42} {'HPO_m':<6} {'KG_m':<6} {'HPO_h':<6} {'KG_h':<6} {'Source'}")
+    print("-" * 82)
     for i, s in enumerate(scores, 1):
         q_name = getattr(s, 'query_name', getattr(s, 'disease_name', ''))
         d_name = getattr(s, 'disease_name', '')
         k_name = getattr(s, 'kg_name', '')
         h_score = getattr(s, 'hpo_score', 0.0)
         k_score = getattr(s, 'kg_score', 0.0)
-        c_score = getattr(s, 'combined_score', 0.0)
+        h_hyb = getattr(s, 'hpo_hybrid', 0.0)
+        k_hyb = getattr(s, 'kg_hybrid', 0.0)
         src = getattr(s, 'source', '')
 
         show_hpo = bool(d_name and d_name != q_name)
         show_kg  = bool(k_name)
 
-        print(f" {i:<3}  {q_name[:45]:<47} {h_score:.3f}  {k_score:.3f}  {c_score:.3f} {src}")
+        print(f" {i:<3}  {q_name[:40]:<42} {h_score:.3f}  {k_score:.3f}  {h_hyb:.3f}  {k_hyb:.3f}  {src}")
         if show_hpo:
             print(f"       HPO \u2192 {d_name[:60]}")
         if show_kg:
@@ -513,7 +514,7 @@ def cmd_score(args):
         # 1. Target explicit template lines like "- Diagnosis: Brugada Syndrome"
         for line in last_text.split('\n'):
             if 'diagnosis:' in line.lower():
-                parts = line.split(':', 1)
+                parts = line.rsplit(':', 1)
                 if len(parts) > 1:
                     cand = parts[1].replace('**', '').strip()
                     if cand:
@@ -888,8 +889,8 @@ def cmd_check(args: list[str]):
         print("SYMBOLIC SCORES:")
         if state.symbolic_scores:
             for i, ds in enumerate(state.symbolic_scores, 1):
-                print(f"  {i}. {ds.disease_name} — combined: {ds.combined_score} "
-                      f"(hpo: {ds.hpo_score}, kg: {ds.kg_score})")
+                print(f"  {i}. {ds.disease_name} — matrix hpo: {ds.hpo_score}, kg: {ds.kg_score}  "
+                      f"hybrid hpo: {ds.hpo_hybrid}, kg: {ds.kg_hybrid}")
         else:
             print("  (none — run /score)")
         print()

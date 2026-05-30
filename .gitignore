@@ -2,6 +2,7 @@ __pycache__
 kg.feather
 shareable
 nsiddx_research_proposal.csv
-hpo_*
+hpo_data
+hpo_data_final
 *.pdf
 *.zip
