@@ -142,6 +142,9 @@ class State:
         # Manually managed DDx entries (persist across /ddx runs)
         self.manual_ddx: list[str] = []
 
+        # Excluded DDx entries (from /remove_ddx on parsed DDx entries)
+        self.excluded_ddx: set[str] = set()
+
     def add_user(self, text: str):
         self.chat_history.append({"role": "user", "content": text})
 
@@ -551,6 +554,13 @@ def cmd_score(args):
                 seen_names.add(d.lower())
         print(f"  Added {len(state.manual_ddx)} manual DDx entries ({len(diseases)} total).")
 
+    # Filter out excluded DDx entries
+    if state.excluded_ddx:
+        before = len(diseases)
+        diseases = [d for d in diseases if d.lower() not in state.excluded_ddx]
+        if len(diseases) < before:
+            print(f"  Excluded {before - len(diseases)} removed entries ({len(diseases)} remaining).")
+
     if not diseases:
         print("No diseases to score. Use /ddx or /add_ddx to add candidates.")
         return
@@ -697,6 +707,11 @@ def cmd_score_rare():
         return
 
     diseases = [m["disease_name"] for m in matches]
+    if state.excluded_ddx:
+        before = len(diseases)
+        diseases = [d for d in diseases if d.lower() not in state.excluded_ddx]
+        if len(diseases) < before:
+            print(f"  Excluded {before - len(diseases)} removed entries ({len(diseases)} remaining).")
     print(f"[Scoring {len(diseases)} rare disease candidates...]")
 
     print("[HPOLoader] Loading HPO data...")
@@ -1003,19 +1018,31 @@ def cmd_delete_symptom(args: list[str]):
         if 0 <= idx < len(combined):
             name = combined[idx]
             if idx < n_present:
-                state.patient_symptoms.pop(idx)
-                removed_present.append(name)
+                removed_name = state.patient_symptoms.pop(idx)
+                hid = hpo.resolve_symptom(removed_name)
+                if hid:
+                    state.patient_hpo_ids.discard(hid)
+                    if state.active_payload:
+                        state.active_payload["presenting_symptoms"]["present"] = [
+                            s for s in state.active_payload["presenting_symptoms"]["present"]
+                            if s["id"] != hid
+                        ]
+                removed_present.append(removed_name)
             else:
-                state.absent_symptoms.pop(idx - n_present)
-                removed_absent.append(name)
+                removed_name = state.absent_symptoms.pop(idx - n_present)
+                hid = hpo.resolve_symptom(removed_name)
+                if hid:
+                    state.absent_hpo_ids.discard(hid)
+                    if state.active_payload:
+                        state.active_payload["presenting_symptoms"]["absent"] = [
+                            s for s in state.active_payload["presenting_symptoms"]["absent"]
+                            if s["id"] != hid
+                        ]
+                removed_absent.append(removed_name)
 
     if removed_present:
-        state.patient_hpo_ids = {hid for s in state.patient_symptoms
-                                 if (hid := hpo.resolve_symptom(s))}
         print(f"Removed present: {', '.join(removed_present)}")
     if removed_absent:
-        state.absent_hpo_ids = {hid for s in state.absent_symptoms
-                                if (hid := hpo.resolve_symptom(s))}
         print(f"Removed absent: {', '.join(removed_absent)}")
 
 
@@ -1029,9 +1056,23 @@ def cmd_add_ddx(args: list[str]):
 
 
 def cmd_remove_ddx(args: list[str]):
-    if not state.manual_ddx:
-        print("No manual DDx entries.")
+    # Parse current LLM DDx entries and deduplicate against manual + excluded
+    parsed = []
+    if state.ddx:
+        parsed = [d for d in _parse_disease_names_from_ddx(state.ddx)
+                  if d.lower() not in state.excluded_ddx]
+
+    # Manual entries (not in excluded)
+    manual = [d for d in state.manual_ddx if d.lower() not in state.excluded_ddx]
+
+    if not parsed and not manual:
+        print("No DDx entries found (run /ddx or /add_ddx first).")
         return
+
+    combined = []
+    combined.extend(parsed)
+    n_parsed = len(parsed)
+    combined.extend(manual)
 
     if args:
         indices = []
@@ -1042,9 +1083,15 @@ def cmd_remove_ddx(args: list[str]):
                 except ValueError:
                     pass
     else:
-        print("Manual DDx entries:")
-        for i, d in enumerate(state.manual_ddx, 1):
-            print(f"  {i}. {d}")
+        if parsed:
+            print("Parsed from DDx:")
+            for i, d in enumerate(parsed, 1):
+                print(f"  {i}. {d}")
+        if manual:
+            start = n_parsed + 1
+            print(f"Manual entries:")
+            for i, d in enumerate(manual, start):
+                print(f"  {i}. {d}")
         raw = input("Enter numbers to remove (comma/space separated): ").strip()
         if not raw:
             return
@@ -1057,8 +1104,18 @@ def cmd_remove_ddx(args: list[str]):
 
     removed = []
     for idx in sorted(set(indices), reverse=True):
-        if 0 <= idx < len(state.manual_ddx):
-            removed.append(state.manual_ddx.pop(idx))
+        if 0 <= idx < len(combined):
+            name = combined[idx]
+            if idx < n_parsed:
+                # LLM-parsed entry → track as excluded
+                state.excluded_ddx.add(name.lower())
+                removed.append(f"{name} (parsed, excluded)")
+            else:
+                # Manual entry → pop from list
+                manual_idx = idx - n_parsed
+                if 0 <= manual_idx < len(state.manual_ddx):
+                    rm = state.manual_ddx.pop(manual_idx)
+                    removed.append(f"{rm} (manual)")
 
     if removed:
         print(f"Removed from DDx list: {', '.join(removed)}")
