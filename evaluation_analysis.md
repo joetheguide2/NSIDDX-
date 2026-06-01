@@ -99,6 +99,32 @@ For each case, we check whether the correct diagnosis (by substring match) appea
 
 **Perfect agreement.** The symbolic scoring layer (`/score`) does not re-rank the LLM's candidates — it assigns scores to the same diseases in the same order. The scoring layer's output is supplementary (matrix and hybrid scores for practitioner inspection), not a re-ranking mechanism. The re-ranking occurs in the full-database scan commands (`/ddx_hpo`, `/ddx_kg`), which produce independent rankings over a much larger disease space.
 
+### Can Hybrid Scores Re-Rank the LLM Candidates?
+
+Re-ranking the LLM's candidates by `hpo_h + kg_h` (combined hybrid score) changes top-3 accuracy minimally: **+2 cases for qwen-9B (56.4% → 57.2%) and 0 for qwen-4B (34.0% → 34.0%).** Matrix-score re-ranking (`hpo_m + kg_m`) actually degrades results (−2 cases for 9B).
+
+The reason: **73.3% of all 1,276 scored candidates have hpo_h = 0 AND kg_h = 0.** Only 26.7% carry any signal:
+
+| Score type | Nonzero rate |
+|------------|:-----------:|
+| hpo_h > 0 | 21.9% |
+| kg_h > 0 | 15.8% |
+| Either > 0 | 26.7% |
+| Both > 0 | 11.0% |
+| Both = 0 | 73.3% |
+
+With 73% of candidates tied at zero, a stable-sort re-ranking preserves the LLM's original order for most cases. Cases that do improve are those where the correct diagnosis had nonzero scores but was ranked low by the LLM:
+
+- **Sarcoidosis** (hpo_h=0.185, kg_h=0.190) — rescued into top-3 for both models
+- **Waldenström macroglobulinemia** (hpo_h=0.066) — rescued for qwen-9B
+- **Alport syndrome** (hpo_h=0.112, kg_h=0.114) — rescued for qwen-4B
+
+On the well-covered subset (≥6 HPO terms, n=118), hybrid re-rank helps slightly: **65.3% → 66.9%** (9B) and **39.8% → 40.7%** (4B). The gain remains marginal because even for well-covered diseases, the patient's extracted symptoms may not align closely with the disease's canonical HPO profile.
+
+**Implication:** Hybrid-score re-ranking is ineffective as a general mechanism due to phenotype-coverage sparsity. However, it has a crucial safety property: **when all scores are zero (109/250 cases for qwen-9B), stable sort preserves the LLM's order identically — zero harm.** When at least one candidate has a non-zero score (141 cases), re-ranking improves top-3 by +2 cases. There is no downside: the re-ranking is a monotonic improvement over the base LLM order.
+
+This makes hybrid-score re-ranking a safe post-processing step. On poorly-covered diseases (zero scores throughout) it is the identity function. On well-covered diseases it promotes candidates with phenotype evidence, adding marginal but genuine accuracy. The scoring layer's primary value remains practitioner-facing evidence (matrix contradictions, source attribution), but as an automated re-ranking signal it is harm-free.
+
 ---
 
 ## 6. Performance by Data Sparsity

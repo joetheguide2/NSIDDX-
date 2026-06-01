@@ -78,6 +78,7 @@ class ClinicalGraphEngine:
             G.add_node(s["id"], name=s["name"], type="absent_symptom")
             color_map[s["id"]] = "#b0bec5"
             labels[s["id"]] = f"🚫 {s['name']}"
+            G.add_edge("Patient", s["id"], label="denies")
 
         # 2. Inject Past Medical History
         for p in extracted_payload.get("past_medical_history", {}).get("present", []):

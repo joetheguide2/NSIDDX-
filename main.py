@@ -249,6 +249,7 @@ def show_help():
       /check [field]               Show state: summary|note|ddx|symptoms|score|scan|all
       /patient <name> [symptoms]   Set patient name and initial symptom strings
       /add_symptom <symptom>       Add a symptom to present list
+      /add_absent_symptom <symptom> Add a symptom to absent list
       /delete_symptom [numbers]    List symptoms; delete by number(s)
       /add_ddx <disease>           Add a disease to the DDx list
       /remove_ddx [numbers]        List DDx entries; remove by number(s)
@@ -269,6 +270,14 @@ if not hasattr(state, 'active_payload') or state.active_payload is None:
 if not hasattr(state, 'manual_ddx'):
     state.manual_ddx = []
 
+def _sync_payload_to_symptoms():
+    """Rebuild flat symptom lists/sets from active_payload (single source of truth)."""
+    p = state.active_payload["presenting_symptoms"]
+    state.patient_symptoms = [s["name"] for s in p["present"]]
+    state.patient_hpo_ids = {s["id"] for s in p["present"] if s.get("id")}
+    state.absent_symptoms = [s["name"] for s in p["absent"]]
+    state.absent_hpo_ids = {s["id"] for s in p["absent"] if s.get("id")}
+
 def cmd_extract_graph(args):
     """Executes structural extraction using MedSpacy while maintaining backwards-compatible HPO IDs and display names."""
     transcript = "\n".join([f"{m['role']}: {m['content']}" for m in state.chat_history])
@@ -284,12 +293,7 @@ def cmd_extract_graph(args):
         ])
 
         state.active_payload = advanced_extractor.extract_clinical_payload(structured_markdown)
-
-        # Syncing variables directly with your existing symbolic engine's expected variables
-        state.patient_hpo_ids = {s["id"] for s in state.active_payload["presenting_symptoms"]["present"]}
-        state.absent_hpo_ids = {s["id"] for s in state.active_payload["presenting_symptoms"]["absent"]}
-        state.patient_symptoms = [s["name"] for s in state.active_payload["presenting_symptoms"]["present"]]
-        state.absent_symptoms = [s["name"] for s in state.active_payload["presenting_symptoms"]["absent"]]
+        _sync_payload_to_symptoms()
 
         print("\n--- EXTRACTED MAPPED ENTITIES ---")
         print(f"Present Phenotypes: {len(state.patient_hpo_ids)}")
@@ -1048,16 +1052,18 @@ def cmd_patient(args: list[str]):
     if len(args) > 1:
         raw = " ".join(args[1:])
         raw_symptoms = [s.strip() for s in raw.split(",") if s.strip()]
-        state.patient_symptoms = raw_symptoms
-        # Try to resolve to HPO IDs immediately
+        # Rebuild active_payload present from raw symptoms
+        present = []
         try:
             from hpo_loader import hpo
             for sf in raw_symptoms:
                 hid = hpo.resolve_symptom(sf)
-                if hid:
-                    state.patient_hpo_ids.add(hid)
+                present.append({"id": hid if hid else "", "name": sf})
         except Exception:
-            pass
+            for sf in raw_symptoms:
+                present.append({"id": "", "name": sf})
+        state.active_payload["presenting_symptoms"]["present"] = present
+        _sync_payload_to_symptoms()
     print(f"Patient set: {state.patient_name}")
     if state.patient_symptoms:
         print(f"Symptoms: {', '.join(state.patient_symptoms)}")
@@ -1076,24 +1082,44 @@ def cmd_add_symptom(args: list[str]):
         return
     name = " ".join(args)
     hid = hpo.resolve_symptom(name)
+    state.active_payload["presenting_symptoms"]["present"].append({
+        "id": hid if hid else "",
+        "name": name,
+    })
+    _sync_payload_to_symptoms()
     if hid:
-        state.patient_symptoms.append(name)
-        state.patient_hpo_ids.add(hid)
         print(f"Added: {name}  →  {hid}  ({hpo.symptom_name(hid)})")
     else:
-        state.patient_symptoms.append(name)
         print(f"Added (unresolved): {name}")
 
 
-def cmd_delete_symptom(args: list[str]):
+def cmd_add_absent_symptom(args: list[str]):
+    if not args:
+        print("Usage: /add_absent_symptom <symptom name>")
+        return
     try:
         from hpo_loader import hpo
     except Exception:
         print("HPO loader not available.")
         return
+    name = " ".join(args)
+    hid = hpo.resolve_symptom(name)
+    state.active_payload["presenting_symptoms"]["absent"].append({
+        "id": hid if hid else "",
+        "name": name,
+    })
+    _sync_payload_to_symptoms()
+    if hid:
+        print(f"Added absent: {name}  →  {hid}  ({hpo.symptom_name(hid)})")
+    else:
+        print(f"Added absent (unresolved): {name}")
 
-    combined = state.patient_symptoms + [f"¬{s}" for s in state.absent_symptoms]
-    n_present = len(state.patient_symptoms)
+
+def cmd_delete_symptom(args: list[str]):
+    present = state.active_payload["presenting_symptoms"]["present"]
+    absent = state.active_payload["presenting_symptoms"]["absent"]
+    combined = [s["name"] for s in present] + [f"¬{s['name']}" for s in absent]
+    n_present = len(present)
     if not combined:
         print("No symptoms to delete.")
         return
@@ -1124,30 +1150,14 @@ def cmd_delete_symptom(args: list[str]):
     removed_absent = []
     for idx in sorted(set(indices), reverse=True):
         if 0 <= idx < len(combined):
-            name = combined[idx]
             if idx < n_present:
-                removed_name = state.patient_symptoms.pop(idx)
-                hid = hpo.resolve_symptom(removed_name)
-                if hid:
-                    state.patient_hpo_ids.discard(hid)
-                    if state.active_payload:
-                        state.active_payload["presenting_symptoms"]["present"] = [
-                            s for s in state.active_payload["presenting_symptoms"]["present"]
-                            if s["id"] != hid
-                        ]
-                removed_present.append(removed_name)
+                s = present.pop(idx)
+                removed_present.append(s["name"])
             else:
-                removed_name = state.absent_symptoms.pop(idx - n_present)
-                hid = hpo.resolve_symptom(removed_name)
-                if hid:
-                    state.absent_hpo_ids.discard(hid)
-                    if state.active_payload:
-                        state.active_payload["presenting_symptoms"]["absent"] = [
-                            s for s in state.active_payload["presenting_symptoms"]["absent"]
-                            if s["id"] != hid
-                        ]
-                removed_absent.append(removed_name)
+                s = absent.pop(idx - n_present)
+                removed_absent.append(s["name"])
 
+    _sync_payload_to_symptoms()
     if removed_present:
         print(f"Removed present: {', '.join(removed_present)}")
     if removed_absent:
@@ -1270,6 +1280,7 @@ COMMANDS = {
     "/check":                 lambda a: cmd_check(a),
     "/patient":               lambda a: cmd_patient(a),
     "/add_symptom":           lambda a: cmd_add_symptom(a),
+    "/add_absent_symptom":    lambda a: cmd_add_absent_symptom(a),
     "/delete_symptom":        lambda a: cmd_delete_symptom(a),
     "/add_ddx":               lambda a: cmd_add_ddx(a),
     "/remove_ddx":            lambda a: cmd_remove_ddx(a),
