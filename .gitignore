@@ -6,3 +6,5 @@ hpo_data
 hpo_data_final
 *.pdf
 *.zip
+*.parquet
+*.csv

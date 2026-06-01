@@ -93,7 +93,7 @@ N. Evidences → Reasoning → Diagnosis
 
 Rank by likelihood, most likely first.
 Frame everything as differential considerations — never a single definitive diagnosis.
-Include at least 4 entries.
+Include exactly 5 entries.
 Never recommend treatments or tests.
 """)
 

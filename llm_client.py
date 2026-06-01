@@ -4,7 +4,7 @@ import json
 
 LLM_BASE = os.environ.get("MEDMO_BASE_URL", "http://localhost:8080/v1")
 
-_client = httpx.Client(timeout=300.0)
+_client = httpx.Client(timeout=600.0)
 
 
 def chat(messages: list[dict], max_tokens=8192, temperature=0.7) -> str:
