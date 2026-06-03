@@ -49,16 +49,38 @@ _EXTRA_ALIASES: dict[str, str] = {
 
 
 HPO_NON_PHENOTYPE_IDS: frozenset[str] = frozenset({
+    # Frequency / temporal
     "HP:0040279", "HP:0040280", "HP:0040281", "HP:0040282",
     "HP:0040283", "HP:0040284", "HP:0040285",
-    "HP:0012823", "HP:0031796", "HP:0031797",
-    "HP:0011009", "HP:0011010", "HP:0003674",
+    "HP:0031796", "HP:0031797",
+    "HP:0025153",   # Transient
+    # Onset / course
+    "HP:0012823", "HP:0011009", "HP:0011010", "HP:0003674",
     "HP:0003577", "HP:0003593", "HP:0003621",
-    "HP:0003584", "HP:0003587", "HP:0011011", "HP:0025297",
+    "HP:0003584", "HP:0003587",
+    "HP:0003676",   # Progressive
+    "HP:0003680",   # Nonprogressive
+    "HP:0011011",
+    # Severity
+    "HP:0012824",   # Severity
+    "HP:0012825",   # Mild
+    "HP:0012826",   # Moderate
+    "HP:0012828",   # Severe
+    # Laterality
+    "HP:0012831",   # Laterality
+    "HP:0012832",   # Bilateral
+    "HP:0012833",   # Unilateral
+    # Distribution
+    "HP:0012837",   # Generalized
+    "HP:0012838",   # Localized
+    "HP:0030650",   # Focal
+    "HP:0020034",   # Diffuse
+    # Mode of inheritance
     "HP:0000005", "HP:0000006", "HP:0000007",
     "HP:0001417", "HP:0001419", "HP:0001423", "HP:0001427",
     "HP:0001428", "HP:0001450",
-    "HP:0032316", "HP:0003743",
+    # Other
+    "HP:0032316", "HP:0003743", "HP:0025297",
 })
 
 

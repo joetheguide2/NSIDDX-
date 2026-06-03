@@ -11,6 +11,7 @@ from pathlib import Path
 import medspacy
 from medspacy.ner import TargetRule
 import pandas as pd
+from hpo_loader import HPO_NON_PHENOTYPE_IDS
 
 HERE = Path(__file__).parent
 HPO_DIR = HERE / "hpo_data_final"
@@ -70,7 +71,10 @@ class ClinicalExtractionPipeline:
     def _resolve_id(self, text: str, category: str) -> str:
         clean_text = text.lower().strip()
         if category == "SYMPTOM":
-            return self.synonym_to_hpo.get(clean_text, None)
+            hid = self.synonym_to_hpo.get(clean_text, None)
+            if hid and hid in HPO_NON_PHENOTYPE_IDS:
+                return None
+            return hid
         elif category == "DISEASE":
             return self.disease_to_id.get(clean_text, None)
         return None
@@ -107,6 +111,8 @@ class ClinicalExtractionPipeline:
         }
 
         current_section = None
+        seen_present = set()
+        seen_absent = set()
         for line in llm_markdown.splitlines():
             line = line.strip()
             if not line:
@@ -135,6 +141,10 @@ class ClinicalExtractionPipeline:
 
                     if concept_id:
                         bucket = "absent" if final_negation else "present"
+                        seen = seen_absent if bucket == "absent" else seen_present
+                        if concept_id in seen:
+                            continue
+                        seen.add(concept_id)
                         target = "presenting_symptoms" if current_section == "symptoms" else "past_medical_history"
                         payload[target][bucket].append({"id": concept_id, "name": ent.text})
 

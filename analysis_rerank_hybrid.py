@@ -10,7 +10,7 @@ MODELS = {
     "qwen-9B": "evaluate_results_qwen-9B-IQ4-XS.csv",
     "qwen-4B": "evaluate_results_qwen3-4B-instruct-UDQ4_k_L.csv",
 }
-TEST_PARQUET = "test_exact_250_sample.parquet"
+TEST_PARQUET = "test_random_250_seed42.parquet"
 
 # Load test set for correct diagnoses
 test_df = pd.read_parquet(TEST_PARQUET)

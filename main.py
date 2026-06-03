@@ -98,7 +98,22 @@ Never recommend treatments or tests.
 """)
 
 STRUCTURE_SUMMARIZE_PROMPT = """You are an advanced clinical translation engine.
-Process the chat transcript and output EXACTLY this format, each symptom should be in a new line with the prefix Presence of or absense of, similarly for all other fields, new symptom means new line:
+Process the chat transcript and extract all clinical findings using standard medical terminology (e.g. "dyspnea" not "shortness of breath", "syncope" not "fainting", "cephalgia" not "headache"). Output EXACTLY this template format. Each symptom on its own line. Never combine multiple symptoms on one line.
+
+Example output:
+### Presenting Symptoms
+Presence of: fever
+Presence of: dyspnea
+Denies: chest pain
+Denies: cough
+
+### Past Medical History
+Presence of: hypertension
+Denies: diabetes mellitus
+
+### Family History
+father -> Presence of: coronary artery disease
+mother -> Denies: cancer
 
 ### Presenting Symptoms
 Presence of: <symptom name>
