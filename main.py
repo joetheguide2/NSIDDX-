@@ -234,11 +234,13 @@ def show_help():
       /clinical_note               Generate structured SOAP clinical note
       /ddx                         Generate differential diagnosis
       /extract_symptoms            Extract + HPO-resolve symptoms (present & absent)
-      /score                       Run symbolic scoring on DDx diseases
-      /ddx_hpo                     Rank ALL HPO diseases — top 5 by hybrid score
-      /ddx_hpo_matrix              Rank ALL HPO diseases — top 5 by matrix score
+      /score                       Run MONDO scoring on DDx diseases
+      /score_kg                    Run PrimeKG-only scoring on DDx diseases (separate from MONDO)
+      /ddx_mondo                   Rank ALL MONDO diseases — top 5 by hybrid score
+      /ddx_mondo_matrix            Rank ALL MONDO diseases — top 5 by matrix score
       /ddx_kg                      Rank ALL PrimeKG diseases — top 5 by hybrid score
       /ddx_kg_matrix               Rank ALL PrimeKG diseases — top 5 by matrix score
+      /ddx_hpo                     (alias for /ddx_mondo)
       /fol [disease_name]          Render FOL string for current symptoms + disease
       /llm_fol                     Ask LLM to generate FOL per diagnosis from DDx text
       /extract_fol                 Extract symptoms via MedSpacy + FOL per diagnosis from DDx
@@ -476,26 +478,22 @@ def cmd_ddx():
 
 def _display_scores(scores, current_syms=None):
     """Display ranked score table and top FOL strings."""
-    print(f"{'Rank':<5} {'Disease (query)':<42} {'HPO_m':<6} {'KG_m':<6} {'HPO_h':<6} {'KG_h':<6} {'Source'}")
+    print(f"{'Rank':<5} {'Disease (query)':<42} {'MONDO_m':<7} {'KG_m':<6} {'MONDO_h':<7} {'KG_h':<6} {'Source'}")
     print("-" * 82)
     for i, s in enumerate(scores, 1):
         q_name = getattr(s, 'query_name', getattr(s, 'disease_name', ''))
         d_name = getattr(s, 'disease_name', '')
-        k_name = getattr(s, 'kg_name', '')
-        h_score = getattr(s, 'hpo_score', 0.0)
+        mm = getattr(s, 'mondo_score', 0.0)
         k_score = getattr(s, 'kg_score', 0.0)
-        h_hyb = getattr(s, 'hpo_hybrid', 0.0)
+        mh = getattr(s, 'mondo_hybrid', 0.0)
         k_hyb = getattr(s, 'kg_hybrid', 0.0)
         src = getattr(s, 'source', '')
 
-        show_hpo = bool(d_name and d_name != q_name)
-        show_kg  = bool(k_name)
+        show_resolved = bool(d_name and d_name != q_name)
 
-        print(f" {i:<3}  {q_name[:40]:<42} {h_score:.3f}  {k_score:.3f}  {h_hyb:.3f}  {k_hyb:.3f}  {src}")
-        if show_hpo:
-            print(f"       HPO \u2192 {d_name[:60]}")
-        if show_kg:
-            print(f"       KG  \u2192 {k_name[:60]}")
+        print(f" {i:<3}  {q_name[:40]:<42} {mm:.3f}  {k_score:.3f}  {mh:.3f}  {k_hyb:.3f}  {src}")
+        if show_resolved:
+            print(f"       \u2192 {d_name[:60]}")
 
     print("\nFOL strings (top 3):")
     from symbolic_engine import compile_fol_string
@@ -507,8 +505,6 @@ def _display_scores(scores, current_syms=None):
         print(f"\n  [{d_name}]")
         if fol_str:
             print(f"  {fol_str}")
-        elif d_id:
-            print(f"  {compile_fol_string(d_id, current_syms)}")
 
 
 def cmd_score(args):
@@ -573,31 +569,20 @@ def cmd_score(args):
         print("No diseases to score. Use /ddx or /add_ddx to add candidates.")
         return
 
-    # Run the symbolic engine scoring
-    from symbolic_engine import score_ddx_diseases, SymptomSets
+    # Run the MONDO-only symbolic scoring
+    from symbolic_engine import score_ddx_diseases_mondo, SymptomSets
     from hpo_loader import hpo
 
-    print("[HPOLoader] Loading HPO data...")
+    print("[MONDO Scorer] Loading HPO data...")
     _ = hpo.symptom_name("HP:0000001")
-    print(f"[HPOLoader] Ready — {len(hpo._id_to_symptom)} symptoms, {len(hpo._synonym_to_id)} surface forms, {len(hpo._disease_to_symptoms)} diseases loaded.\n")
+    print(f"[MONDO Scorer] Ready — {len(hpo._id_to_symptom)} symptoms, {len(hpo._synonym_to_id)} surface forms, {len(hpo._disease_to_symptoms)} diseases loaded.\n")
 
     current_syms = SymptomSets(
         present=state.patient_hpo_ids,
         absent=state.absent_hpo_ids
     )
 
-    # Try to pass KG disease symptoms from scanner if loaded
-    kg_syms = None
-    try:
-        from scanner import scanner
-        scanner._load()  # ensure scanner indices are built
-        if scanner._loaded:
-            kg_syms = {k: set(v) for k, v in scanner.disease_symptoms.items()}
-    except Exception:
-        pass
-
-    # FIXED: Flipped current_syms and diseases to match expected engine signature
-    scores = score_ddx_diseases(current_syms, diseases, kg_disease_symptoms=kg_syms)
+    scores = score_ddx_diseases_mondo(current_syms, diseases)
     state.symbolic_scores = scores
 
     _display_scores(scores, current_syms)
@@ -703,7 +688,7 @@ def cmd_extract_fol(args):
 
 def cmd_score_rare():
     from hpo_loader import hpo
-    from symbolic_engine import score_ddx_diseases, SymptomSets
+    from symbolic_engine import score_ddx_diseases_mondo, SymptomSets
 
     if not state.rare_disease_scan_results:
         print("No rare disease scan results. Run /rare_disease_scan first.")
@@ -722,9 +707,70 @@ def cmd_score_rare():
             print(f"  Excluded {before - len(diseases)} removed entries ({len(diseases)} remaining).")
     print(f"[Scoring {len(diseases)} rare disease candidates...]")
 
-    print("[HPOLoader] Loading HPO data...")
+    print("[MONDO Scorer] Loading HPO data...")
     _ = hpo.symptom_name("HP:0000001")
-    print(f"[HPOLoader] Ready \u2014 {len(hpo._id_to_symptom)} symptoms, {len(hpo._synonym_to_id)} surface forms, {len(hpo._disease_to_symptoms)} diseases loaded.\n")
+    print(f"[MONDO Scorer] Ready \u2014 {len(hpo._id_to_symptom)} symptoms, {len(hpo._synonym_to_id)} surface forms, {len(hpo._disease_to_symptoms)} diseases loaded.\n")
+
+    current_syms = SymptomSets(
+        present=state.patient_hpo_ids,
+        absent=state.absent_hpo_ids
+    )
+
+    scores = score_ddx_diseases_mondo(current_syms, diseases)
+    state.symbolic_scores = scores
+    _display_scores(scores, current_syms)
+
+
+def cmd_score_kg():
+    """
+    Score current synthetic (DDx) diseases against PrimeKG only.
+    Independent from the MONDO/HPO pipeline.
+    """
+    from hpo_loader import hpo
+    from symbolic_engine import score_ddx_diseases_kg, SymptomSets
+
+    diseases = []
+    if hasattr(state, 'ddx') and state.ddx:
+        print("[Running PrimeKG-only scoring on DDx diseases...]")
+        last_text = state.ddx
+
+        raw_matches = []
+        for line in last_text.split('\n'):
+            if 'diagnosis:' in line.lower():
+                parts = line.rsplit(':', 1)
+                if len(parts) > 1:
+                    cand = parts[1].replace('**', '').strip()
+                    if cand:
+                        raw_matches.append(cand)
+
+        if not raw_matches:
+            raw_matches = re.findall(r'(?:^\s*[\d\.\-\*\+]+)?\s*\*\*([^*:\n]+)\*\*', last_text, re.MULTILINE)
+
+        if not raw_matches:
+            for line in last_text.split('\n'):
+                line = line.strip()
+                m = re.match(r'^[\d\.\-\*\+\s]+\s*([A-Za-z0-9\s\-\(\),]+)', line)
+                if m:
+                    cand = m.group(1).split(':')[0].split(' - ')[0].strip()
+                    raw_matches.append(cand)
+
+        exclude_terms = {"differential diagnosis", "diagnosis", "diagnostics", "diagnostic considerations", "summary", "provisional diagnosis"}
+        for match in raw_matches:
+            cleaned = match.strip()
+            if cleaned.lower() not in exclude_terms and len(cleaned) > 2:
+                diseases.append(cleaned)
+        print(f"  Parsed {len(diseases)} disease names from DDx text.")
+
+    if state.manual_ddx:
+        seen_names = {d.lower() for d in diseases}
+        for d in state.manual_ddx:
+            if d.lower() not in seen_names:
+                diseases.append(d)
+                seen_names.add(d.lower())
+
+    if not diseases:
+        print("No diseases to score. Use /ddx or /add_ddx to add candidates.")
+        return
 
     current_syms = SymptomSets(
         present=state.patient_hpo_ids,
@@ -740,7 +786,7 @@ def cmd_score_rare():
     except Exception:
         pass
 
-    scores = score_ddx_diseases(current_syms, diseases, kg_disease_symptoms=kg_syms)
+    scores = score_ddx_diseases_kg(current_syms, diseases, kg_syms or {})
     state.symbolic_scores = scores
     _display_scores(scores, current_syms)
 
@@ -767,14 +813,14 @@ def _display_matrix_ranking(scores, source_label, matrix_attr):
         print(f" {i:<3}  {s.disease_name[:40]:<42} {mc:<7.3f} {len(s.matched_symptoms):<8} {len(s.contradicted)}")
 
 
-def _hpo_scoring_preamble():
-    """Common setup for ddx_hpo and ddx_hpo_matrix.  Returns (SymptomSets, list[DiseaseScore]) or None."""
-    from symbolic_engine import rank_all_hpo_diseases, SymptomSets
+def _mondo_scoring_preamble():
+    """Common setup for ddx_mondo and ddx_mondo_matrix.  Returns (SymptomSets, list[DiseaseScore]) or None."""
+    from symbolic_engine import rank_all_mondo_diseases, SymptomSets
     if not state.patient_hpo_ids and not state.absent_hpo_ids:
         print("No patient symptoms available. Run /extract_symptoms or /add_symptom first.")
         return None
     current_syms = SymptomSets(present=state.patient_hpo_ids, absent=state.absent_hpo_ids)
-    scores = rank_all_hpo_diseases(current_syms)
+    scores = rank_all_mondo_diseases(current_syms)
     if not scores:
         print("No diseases scored.")
         return None
@@ -805,26 +851,26 @@ def _kg_scoring_preamble():
     return current_syms, scores
 
 
-def cmd_ddx_hpo(args):
-    """Rank all HPO diseases — top 5 by hybrid score."""
-    preamble = _hpo_scoring_preamble()
+def cmd_ddx_mondo(args):
+    """Rank all MONDO diseases — top 5 by hybrid score."""
+    preamble = _mondo_scoring_preamble()
     if preamble is None:
         return
     _current_syms, scores = preamble
-    state.symbolic_scores = sorted(scores, key=lambda x: x.hpo_hybrid, reverse=True)
-    _display_hybrid_ranking(state.symbolic_scores, "HPO", "hpo_hybrid")
-    print(f"\n({len(scores):,} diseases scored from HPO database)")
+    state.symbolic_scores = sorted(scores, key=lambda x: x.mondo_hybrid, reverse=True)
+    _display_hybrid_ranking(state.symbolic_scores, "MONDO", "mondo_hybrid")
+    print(f"\n({len(scores):,} diseases scored from MONDO database)")
 
 
-def cmd_ddx_hpo_matrix(args):
-    """Rank all HPO diseases — top 5 by matrix score."""
-    preamble = _hpo_scoring_preamble()
+def cmd_ddx_mondo_matrix(args):
+    """Rank all MONDO diseases — top 5 by matrix score."""
+    preamble = _mondo_scoring_preamble()
     if preamble is None:
         return
     _current_syms, scores = preamble
-    state.symbolic_scores = scores  # already sorted by hpo_score
-    _display_matrix_ranking(state.symbolic_scores, "HPO", "hpo_score")
-    print(f"\n({len(scores):,} diseases scored from HPO database)")
+    state.symbolic_scores = scores  # already sorted by mondo_score
+    _display_matrix_ranking(state.symbolic_scores, "MONDO", "mondo_score")
+    print(f"\n({len(scores):,} diseases scored from MONDO database)")
 
 
 def cmd_ddx_kg(args):
@@ -1266,11 +1312,14 @@ COMMANDS = {
     "/ddx":                   lambda a: cmd_ddx(),
     "/extract_symptoms":      lambda a: cmd_extract_graph(a),
     "/score":                 lambda a: cmd_score(a),
-    "/ddx_hpo":               lambda a: cmd_ddx_hpo(a),
-    "/ddx_hpo_matrix":        lambda a: cmd_ddx_hpo_matrix(a),
+    "/ddx_mondo":             lambda a: cmd_ddx_mondo(a),
+    "/ddx_mondo_matrix":      lambda a: cmd_ddx_mondo_matrix(a),
+    "/ddx_hpo":               lambda a: cmd_ddx_mondo(a),
+    "/ddx_hpo_matrix":        lambda a: cmd_ddx_mondo_matrix(a),
     "/ddx_kg":                lambda a: cmd_ddx_kg(a),
     "/ddx_kg_matrix":         lambda a: cmd_ddx_kg_matrix(a),
     "/score_rare":            lambda a: cmd_score_rare(),
+    "/score_kg":              lambda a: cmd_score_kg(),
     "/fol":                   lambda a: cmd_fol(a),
     "/llm_fol":               lambda a: cmd_llm_fol(a),
     "/extract_fol":           lambda a: cmd_extract_fol(a),

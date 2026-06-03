@@ -30,6 +30,21 @@ class HpoLookup:
             self._synonym_to_id = json.load(f)
         self._loaded = True
 
+    def _load_mondo(self):
+        if hasattr(self, "_mondo_loaded") and self._mondo_loaded:
+            return
+        mondo_path = HPO_DIR / "mondo_disease_to_id.json"
+        xref_path = HPO_DIR / "mondo_xref_to_id.json"
+        self._mondo_name_to_id: dict[str, str] = {}
+        self._mondo_xref_to_id: dict[str, str] = {}
+        if mondo_path.exists():
+            with open(mondo_path) as f:
+                self._mondo_name_to_id = json.load(f)
+        if xref_path.exists():
+            with open(xref_path) as f:
+                self._mondo_xref_to_id = json.load(f)
+        self._mondo_loaded = True
+
     def find_disease(self, name: str) -> Optional[dict]:
         self._load()
         lowered = name.strip().lower()
@@ -38,6 +53,15 @@ class HpoLookup:
             info = self._disease_to_symptoms.get(did)
             if info:
                 return {"id": did, "name": info["name"], "present": info.get("present", []), "absent": info.get("absent", [])}
+        # MONDO fallback: exact MONDO name -> bridge via xref
+        self._load_mondo()
+        mondo_id = self._mondo_name_to_id.get(lowered)
+        if mondo_id and self._mondo_xref_to_id:
+            for hpo_id, m_id in self._mondo_xref_to_id.items():
+                if m_id == mondo_id and hpo_id in self._id_to_disease:
+                    info = self._disease_to_symptoms.get(hpo_id)
+                    if info:
+                        return {"id": hpo_id, "name": info["name"], "present": info.get("present", []), "absent": info.get("absent", [])}
         return None
 
     def normalize_symptoms(self, terms: list[str]) -> set[str]:

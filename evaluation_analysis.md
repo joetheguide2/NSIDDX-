@@ -141,9 +141,13 @@ Diseases vary widely in how much phenotype data exists in HPO and KG. We group c
 | 11–25 | 44 | 61.4% | 6.8% | 0.0% | 29.5% |
 | 26+ | 70 | **71.4%** | 12.9% | 12.9% | **41.4%** |
 
-**Clear gradient: more phenotype data → higher accuracy.** DDx accuracy ranges from 42.5% (zero HPO terms) to 71.4% (26+ terms). The +28.9 pp gap demonstrates that the pipeline works best when the symbolic knowledge layer is rich.
+**Clear gradient: more phenotype data → higher ddx_3 accuracy.** However, **this is not a system effect — it is pure LLM accuracy.** The symbolic scoring layer does not re-rank the LLM's candidates (Section 5 shows only +2 cases from re-ranking). The ddx_3 metric measures the LLM's top-3 diagnoses, which is independent of the symbolic pipeline.
 
-Critically, the HPO and KG symbolic metrics (`hpo_3`, `kg_3`) are essentially zero for diseases with few or no phenotype terms — these diseases exist in the name dictionary but have no symptom profiles to score against. This is a data coverage limitation, not a pipeline failure.
+The gradient exists because HPO term count correlates with disease commonness and clinical familiarity: well-phenotyped diseases (e.g., sarcoidosis, rheumatoid arthritis) are well-represented in medical literature and therefore better-diagnosed by the LLM. Poorly-phenotyped diseases (0 HPO terms) are often rare, poorly-described conditions that the LLM has less training data for.
+
+**The symbolic system contributes separately and independently** — through the rare disease scanner (+10.8 pp recall for 9B, Section 3), contradiction flags (21.2% of cases, Section 8), and practitioner-facing evidence — not through re-ranking the LLM's output.
+
+The symbolic metrics tell a different story: `hpo_3` and `kg_3` are essentially zero for diseases with few phenotype terms, confirming that these diseases exist in the name dictionary but have no symptom profiles to score against. This is a data coverage limitation, not a pipeline failure.
 
 ### By KG Phenotype Edges
 

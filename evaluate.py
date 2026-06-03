@@ -2,6 +2,10 @@
 """
 evaluate.py — Batch evaluation of NSIDDx+ pipeline on parquet dataset.
 
+Runs two independent scoring pipelines:
+  - MONDO scoring (/score, /ddx_mondo) — HPO phenotype profiles, MONDO name resolution
+  - PrimeKG scoring (/score_kg, /ddx_kg) — kg.feather disease_phenotype edges
+
 Usage:
     uv run python evaluate.py test-00000-of-00001.parquet
 """
@@ -15,23 +19,16 @@ import time
 import csv
 from pathlib import Path
 
-
 import pandas as pd
 
 from main import (state, cmd_ddx, cmd_extract_graph, cmd_score,
-                  cmd_ddx_hpo, cmd_ddx_kg, cmd_rare_disease_scan, cmd_score_rare)
-
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
+                  cmd_score_kg, cmd_ddx_mondo, cmd_ddx_mondo_matrix,
+                  cmd_ddx_kg, cmd_ddx_kg_matrix, cmd_rare_disease_scan,
+                  cmd_score_rare)
 
 RANK_CUTOFFS = (1, 3, 5)
 MATCH_METHODS = ("exact", "substring", "token")
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 def capture_and_save(func, *args, **kwargs):
     buf = io.StringIO()
@@ -48,9 +45,11 @@ def capture_and_save(func, *args, **kwargs):
 def match_exact(result, correct):
     return result.lower() == correct.lower()
 
+
 def match_substring(result, correct):
     a, b = result.lower(), correct.lower()
     return a in b or b in a
+
 
 def match_token(result, correct):
     tokens_a = set(result.lower().split())
@@ -60,6 +59,7 @@ def match_token(result, correct):
     overlap = len(tokens_a & tokens_b)
     return overlap / max(len(tokens_a), len(tokens_b)) >= 0.5
 
+
 MATCH_FUNCS = {
     "exact": match_exact,
     "substring": match_substring,
@@ -68,7 +68,6 @@ MATCH_FUNCS = {
 
 
 def reset_state():
-    """Reset all mutable state fields between cases."""
     state.chat_history = []
     state.patient_name = ""
     state.chat_summary = ""
@@ -87,38 +86,32 @@ def reset_state():
     }
 
 
-# ---------------------------------------------------------------------------
-# Regex parsers for stdout output
-# ---------------------------------------------------------------------------
-
-# /score and /score_rare:
-#  1    Disease Name                           0.000  0.000  0.000  0.000  both
 SCORE_RE = re.compile(
     r'^\s*(\d+)\s{2,}(.+?)\s{3,}(-?\d+\.\d+)\s{2,}(-?\d+\.\d+)\s{2,}'
     r'(\d+\.\d+)\s{2,}(\d+\.\d+)\s{2,}(\S+)',
     re.MULTILINE
 )
 
+
 def parse_score_table(text):
     results = []
     for m in SCORE_RE.finditer(text):
         results.append({
             "disease": m.group(2).strip(),
-            "hpo_m": float(m.group(3)),
+            "mondo_m": float(m.group(3)),
             "kg_m": float(m.group(4)),
-            "hpo_h": float(m.group(5)),
+            "mondo_h": float(m.group(5)),
             "kg_h": float(m.group(6)),
             "source": m.group(7),
         })
     return results
 
 
-# /ddx_hpo and /ddx_kg:
-#  1    Disease Name                           0.444   2        0
 HYBRID_RE = re.compile(
     r'^\s*(\d+)\s{2,}(.+?)\s{3,}(\d+\.\d+)\s{3,}(\d+)\s{3,}(\d+)',
     re.MULTILINE
 )
+
 
 def parse_hybrid_ranking_table(text):
     results = []
@@ -132,19 +125,15 @@ def parse_hybrid_ranking_table(text):
     return results
 
 
-# /rare_disease_scan:
-#   1. Disease Name
-#      Confidence : 0.721
-#      Matching   : symptom1, symptom2
 RARE_DISEASE_RE = re.compile(r'^\s*(\d+)\.\s+(.+)$', re.MULTILINE)
 RARE_CONF_RE    = re.compile(r'^\s+Confidence\s+:\s+([\d.]+)', re.MULTILINE)
 RARE_MATCH_RE   = re.compile(r'^\s+Matching\s+:\s+(.+)$', re.MULTILINE)
+
 
 def parse_rare_scan_results(text):
     results = []
     for dm in RARE_DISEASE_RE.finditer(text):
         disease_end = dm.end()
-        # Find the next disease match start (or end of string)
         next_dm = RARE_DISEASE_RE.search(text, disease_end)
         block_end = next_dm.start() if next_dm else len(text)
         block = text[disease_end:block_end]
@@ -161,14 +150,10 @@ def parse_rare_scan_results(text):
     return results
 
 
-# /extract_graph:
-#   Present Phenotypes: 3
-#   Absent Phenotypes: 2
-#     HP:0002094  Dyspnea
-#     HP:0008830  ¬Chest pain
 EXTRACT_PRESENT_RE  = re.compile(r'Present Phenotypes:\s+(\d+)')
 EXTRACT_ABSENT_RE   = re.compile(r'Absent Phenotypes:\s+(\d+)')
 EXTRACT_HPO_LINE_RE = re.compile(r'\s+(HP:\d+)\s+(.*)')
+
 
 def parse_extract_counts(text):
     np_ = int(EXTRACT_PRESENT_RE.search(text).group(1)) if EXTRACT_PRESENT_RE.search(text) else 0
@@ -187,14 +172,15 @@ def parse_extract_counts(text):
 
 TOTAL_SCORED_RE = re.compile(r'\(([\d,]+)\s+diseases scored from')
 
+
 def parse_total_scored(text):
     m = TOTAL_SCORED_RE.search(text)
     return int(m.group(1).replace(",", "")) if m else 0
 
 
-# /ddx: diagnose lines like "- Diagnosis: Disease Name"
 DDX_DIAG_RE = re.compile(r'(?:^|\n)[^:\n]*diagnosis:\s*(.+?)$', re.IGNORECASE | re.MULTILINE)
 DDX_ARROW_RE = re.compile(r'[→>]\s*([A-Z][^\n\r→>]+?)(?:\s*$|\n)', re.MULTILINE)
+
 
 def parse_ddx_diseases(text):
     names = []
@@ -216,12 +202,7 @@ def parse_ddx_diseases(text):
     return result
 
 
-# ---------------------------------------------------------------------------
-# Metrics computation
-# ---------------------------------------------------------------------------
-
 def compute_metrics(ranked_list, correct_diagnosis, key="disease"):
-    """Return dict like {'1_exact': True, '1_substring': False, ...}."""
     results = {}
     for cutoff in RANK_CUTOFFS:
         top_n = ranked_list[:cutoff]
@@ -231,10 +212,6 @@ def compute_metrics(ranked_list, correct_diagnosis, key="disease"):
             results[f"{cutoff}_{method_name}"] = found
     return results
 
-
-# ---------------------------------------------------------------------------
-# Pipeline runner
-# ---------------------------------------------------------------------------
 
 def run_case(case_summary, correct_diagnosis):
     """Run full pipeline on one case, return flat dict of all outputs + metrics."""
@@ -268,7 +245,7 @@ def run_case(case_summary, correct_diagnosis):
     row["ddx_raw"] = raw
     row["ddx_diseases"] = "; ".join(parse_ddx_diseases(raw)) if not err else ""
 
-    # ---- Step 4: /score ----
+    # ---- Step 4: /score — MONDO-only pipeline ----
     t0 = time.time()
     raw, err = capture_and_save(cmd_score, [])
     row["score_time_sec"] = round(time.time() - t0, 2)
@@ -276,16 +253,24 @@ def run_case(case_summary, correct_diagnosis):
     ddx_ranked = parse_score_table(raw) if not err else []
     row["score_ranked_json"] = json.dumps(ddx_ranked)
 
-    # ---- Step 5: /ddx_hpo ----
+    # ---- Step 5: /score_kg — PrimeKG-only pipeline ----
     t0 = time.time()
-    raw, err = capture_and_save(cmd_ddx_hpo, [])
-    row["ddx_hpo_time_sec"] = round(time.time() - t0, 2)
-    row["ddx_hpo_raw"] = raw
-    hpo_ranked = parse_hybrid_ranking_table(raw) if not err else []
-    row["ddx_hpo_ranked_json"] = json.dumps(hpo_ranked)
-    row["hpo_total_scored"] = parse_total_scored(raw) if not err else 0
+    raw, err = capture_and_save(cmd_score_kg)
+    row["score_kg_time_sec"] = round(time.time() - t0, 2)
+    row["score_kg_raw"] = raw
+    kg_ddx_ranked = parse_score_table(raw) if not err else []
+    row["score_kg_ranked_json"] = json.dumps(kg_ddx_ranked)
 
-    # ---- Step 6: /ddx_kg ----
+    # ---- Step 6: /ddx_mondo ----
+    t0 = time.time()
+    raw, err = capture_and_save(cmd_ddx_mondo, [])
+    row["ddx_mondo_time_sec"] = round(time.time() - t0, 2)
+    row["ddx_mondo_raw"] = raw
+    mondo_ranked = parse_hybrid_ranking_table(raw) if not err else []
+    row["ddx_mondo_ranked_json"] = json.dumps(mondo_ranked)
+    row["mondo_total_scored"] = parse_total_scored(raw) if not err else 0
+
+    # ---- Step 7: /ddx_kg ----
     t0 = time.time()
     raw, err = capture_and_save(cmd_ddx_kg, [])
     row["ddx_kg_time_sec"] = round(time.time() - t0, 2)
@@ -294,7 +279,7 @@ def run_case(case_summary, correct_diagnosis):
     row["ddx_kg_ranked_json"] = json.dumps(kg_ranked)
     row["kg_total_scored"] = parse_total_scored(raw) if not err else 0
 
-    # ---- Step 7: /rare_disease_scan ----
+    # ---- Step 8: /rare_disease_scan ----
     t0 = time.time()
     raw, err = capture_and_save(cmd_rare_disease_scan)
     row["rare_scan_time_sec"] = round(time.time() - t0, 2)
@@ -302,7 +287,7 @@ def run_case(case_summary, correct_diagnosis):
     rare_scan_list = parse_rare_scan_results(raw) if not err else []
     row["rare_scan_results_json"] = json.dumps(rare_scan_list)
 
-    # ---- Step 8: /score_rare ----
+    # ---- Step 9: /score_rare ----
     t0 = time.time()
     raw, err = capture_and_save(cmd_score_rare)
     row["score_rare_time_sec"] = round(time.time() - t0, 2)
@@ -310,10 +295,10 @@ def run_case(case_summary, correct_diagnosis):
     rare_score_ranked = parse_score_table(raw) if not err else []
     row["score_rare_ranked_json"] = json.dumps(rare_score_ranked)
 
-    # ---- Step 9: Metrics ----
+    # ---- Metrics ----
     modules = {
         "ddx": ddx_ranked,
-        "hpo": hpo_ranked,
+        "mondo": mondo_ranked,
         "kg": kg_ranked,
         "rare_score": rare_score_ranked,
     }
@@ -321,22 +306,16 @@ def run_case(case_summary, correct_diagnosis):
         for suffix, val in compute_metrics(ranked, correct_diagnosis).items():
             row[f"{mod_name}_{suffix}"] = val
 
-    # rare_scan — no cutoff, just found/not found
     for method_name in MATCH_METHODS:
         match_fn = MATCH_FUNCS[method_name]
         found = any(match_fn(e["disease"], correct_diagnosis) for e in rare_scan_list)
         row[f"rare_found_{method_name}"] = found
 
-    # Total time
     time_cols = [k for k in row if k.endswith("_time_sec")]
     row["total_time_sec"] = round(sum(row[c] for c in time_cols), 2)
 
     return row
 
-
-# ---------------------------------------------------------------------------
-# Warmup — pre-load all data in the parent process once
-# ---------------------------------------------------------------------------
 
 def warmup():
     print("[Warmup] Loading HPO data...")
@@ -349,10 +328,6 @@ def warmup():
 
     print("[Warmup] All data loaded.\n")
 
-
-# ---------------------------------------------------------------------------
-# Main batch entry point
-# ---------------------------------------------------------------------------
 
 def main():
     if len(sys.argv) < 2:
@@ -374,14 +349,12 @@ def main():
     completed_indices = set()
     csv_fieldnames = None
 
-    # Check for existing results (resume support)
     if output_path.exists() and output_path.stat().st_size > 0:
         existing = pd.read_csv(output_path, usecols=["case_index"])
         completed_indices = set(existing["case_index"])
         csv_fieldnames = list(pd.read_csv(output_path, nrows=0).columns)
         print(f"[Checkpoint] {len(completed_indices)} cases already done, resuming")
 
-    # Build list of (case, correct, idx) tuples
     cases = []
     for idx, row_series in df.iterrows():
         cases.append((
@@ -390,7 +363,6 @@ def main():
             idx,
         ))
 
-    # Build expected column template for error rows (no LLM calls needed)
     def build_column_template():
         cols = [
             "clean_case_presentation", "correct_diagnosis",
@@ -398,12 +370,13 @@ def main():
             "extract_present_ids", "extract_absent_ids",
             "ddx_time_sec", "ddx_raw", "ddx_diseases",
             "score_time_sec", "score_raw", "score_ranked_json",
-            "ddx_hpo_time_sec", "ddx_hpo_raw", "ddx_hpo_ranked_json", "hpo_total_scored",
+            "score_kg_time_sec", "score_kg_raw", "score_kg_ranked_json",
+            "ddx_mondo_time_sec", "ddx_mondo_raw", "ddx_mondo_ranked_json", "mondo_total_scored",
             "ddx_kg_time_sec", "ddx_kg_raw", "ddx_kg_ranked_json", "kg_total_scored",
             "rare_scan_time_sec", "rare_scan_raw", "rare_scan_results_json",
             "score_rare_time_sec", "score_rare_raw", "score_rare_ranked_json",
         ]
-        for mod in ["ddx", "hpo", "kg", "rare_score"]:
+        for mod in ["ddx", "mondo", "kg", "rare_score"]:
             for cutoff in RANK_CUTOFFS:
                 for method in MATCH_METHODS:
                     cols.append(f"{mod}_{cutoff}_{method}")
@@ -443,12 +416,12 @@ def main():
                         for col in result:
                             if col.endswith("_time_sec"):
                                 result[col] = 0
-                            if col in ("hpo_total_scored", "kg_total_scored",
+                            if col in ("mondo_total_scored", "kg_total_scored",
                                        "extract_n_present", "extract_n_absent"):
                                 result[col] = 0
                             if any(col.startswith(f"{m}_") for m in
                                    ["ddx_1", "ddx_3", "ddx_5",
-                                    "hpo_1", "hpo_3", "hpo_5",
+                                    "mondo_1", "mondo_3", "mondo_5",
                                     "kg_1", "kg_3", "kg_5",
                                     "rare_score_1", "rare_score_3", "rare_score_5",
                                     "rare_found"]):
@@ -490,9 +463,8 @@ def main():
         result_df = pd.read_csv(output_path) if output_path.exists() else pd.DataFrame()
         if not result_df.empty:
             result_df.sort_values("case_index", inplace=True)
-        print(f"\nCompleted {len(result_df)} results → {output_path}")
+        print(f"\nCompleted {len(result_df)} results \u2192 {output_path}")
 
-    # Quick summary
     print("\n=== Quick Summary (accuracy) ===")
     metric_cols = [c for c in result_df.columns
                    if any(c.endswith(f"_{m}") for m in MATCH_METHODS)]
@@ -505,8 +477,8 @@ def main():
         print(f"  Avg present phenotypes: {result_df['extract_n_present'].mean():.1f}")
     if "extract_n_absent" in result_df.columns:
         print(f"  Avg absent phenotypes: {result_df['extract_n_absent'].mean():.1f}")
-    if "hpo_total_scored" in result_df.columns:
-        print(f"  Avg HPO diseases scored: {result_df['hpo_total_scored'].mean():.1f}")
+    if "mondo_total_scored" in result_df.columns:
+        print(f"  Avg MONDO diseases scored: {result_df['mondo_total_scored'].mean():.1f}")
     if "kg_total_scored" in result_df.columns:
         print(f"  Avg KG diseases scored: {result_df['kg_total_scored'].mean():.1f}")
 
