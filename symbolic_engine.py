@@ -191,7 +191,6 @@ def rank_all_mondo_diseases(symptoms: SymptomSets) -> list[DiseaseScore]:
         )
         if ds.source == "mondo":
             results.append(ds)
-            results.append(ds)
 
     # Dedup by disease name: if two entries share the same name,
     # keep only the one with the highest score (larger profile wins).
