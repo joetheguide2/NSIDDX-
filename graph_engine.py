@@ -133,7 +133,7 @@ class ClinicalGraphEngine:
             d_name_lower = d_name.lower().strip()
             
             from hpo_loader import hpo as hpo_instance
-            hpo_present_ids = hpo_instance.disease_present_ids(d_id) if d_id in hpo_instance._id_to_disease else set()
+            hpo_present_ids = hpo_instance.disease_present_ids(d_id) if hpo_instance.disease_profile(d_id) else set()
 
             for s in extracted_payload.get("presenting_symptoms", {}).get("present", []):
                 s_id = s["id"]

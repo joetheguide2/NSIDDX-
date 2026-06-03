@@ -373,12 +373,11 @@ def rebuild():
     for hpo_id, mondo_id in mondo_xref_to_id.items():
         mondo_to_hpo[mondo_id].append(hpo_id)
 
-    # Only keep MONDO IDs that merge 2+ distinct HPO profiles
-    # (single-source MONDO profiles are exact duplicates of their source)
+    # Keep all MONDO IDs that have at least one HPO profile
     mondo_to_symptoms = {}
     for m_id, hpo_ids in mondo_to_hpo.items():
         hpo_ids_in_hpoa = [h for h in hpo_ids if h in disease_to_symptoms]
-        if len(hpo_ids_in_hpoa) < 2:
+        if len(hpo_ids_in_hpoa) < 1:
             continue
         merged = {"name": "", "present": [], "absent": [],
                   "_seen_present": set(), "_seen_absent": set()}

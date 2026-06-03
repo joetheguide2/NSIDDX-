@@ -179,8 +179,8 @@ def rank_all_mondo_diseases(symptoms: SymptomSets) -> list[DiseaseScore]:
 
     results: list[DiseaseScore] = []
 
-    # HPO-keyed profiles (OMIM/ORPHA/DECIPHER)
-    for disease_id in hpo._disease_to_symptoms:
+    # Unified disease profiles (MONDO, OMIM, ORPHA)
+    for disease_id in hpo._profile_for_id:
         d_name = hpo.disease_name(disease_id)
         d_present = hpo.disease_present_ids(disease_id)
         d_absent = hpo.disease_absent_ids(disease_id)
@@ -191,19 +191,22 @@ def rank_all_mondo_diseases(symptoms: SymptomSets) -> list[DiseaseScore]:
         )
         if ds.source == "mondo":
             results.append(ds)
-
-    # MONDO-keyed profiles (supplementary — merged profiles not in HPO keyset)
-    for disease_id in hpo._mondo_to_symptoms:
-        d_name = hpo.disease_name(disease_id)
-        d_present = hpo.disease_present_ids(disease_id)
-        d_absent = hpo.disease_absent_ids(disease_id)
-
-        ds = _score_one_mondo(
-            present, absent, disease_id, d_name, d_name,
-            hpo, d_present, d_absent, confirmed,
-        )
-        if ds.source == "mondo":
             results.append(ds)
+
+    # Dedup by disease name: if two entries share the same name,
+    # keep only the one with the highest score (larger profile wins).
+    seen: dict[str, DiseaseScore] = {}
+    for ds in results:
+        nk = ds.disease_name.lower()
+        if nk in seen:
+            existing = seen[nk]
+            if ds.mondo_score > existing.mondo_score:
+                seen[nk] = ds
+            elif ds.mondo_score == existing.mondo_score and len(ds.matched_symptoms) > len(existing.matched_symptoms):
+                seen[nk] = ds
+        else:
+            seen[nk] = ds
+    results = list(seen.values())
 
     results.sort(key=lambda x: x.mondo_score, reverse=True)
     return results

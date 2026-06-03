@@ -13,9 +13,12 @@ MODELS = {
 
 def get_hpo_count(dx):
     dx_lower = dx.lower().strip().rstrip(".")
-    for name, did in hpo._disease_name_to_id.items():
-        if name.lower().strip().rstrip(".") == dx_lower:
-            return len(hpo._disease_to_symptoms.get(did, {}).get("present", []))
+    did = hpo.resolve_disease(dx_lower)
+    if did is None:
+        return 0
+    prof = hpo.disease_profile(did)
+    if prof:
+        return len(prof.get("present", []))
     return 0
 
 def substring_match(correct, candidate):

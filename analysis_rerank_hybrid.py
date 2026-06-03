@@ -21,21 +21,12 @@ correct_diagnoses = test_df["correct_diagnosis"].tolist()
 def get_hpo_phenotype_count(correct_dx: str) -> int:
     """Count HPO phenotype terms for the given disease name."""
     dx_lower = correct_dx.lower().strip().rstrip(".")
-    found_id = None
-    for name, disease_id in hpo._disease_name_to_id.items():
-        if name.lower().strip().rstrip(".") == dx_lower:
-            found_id = disease_id
-            break
-    if found_id is None:
-        for name, disease_id in hpo._disease_name_to_id.items():
-            nl = name.lower().strip().rstrip(".")
-            if dx_lower in nl or nl in dx_lower:
-                found_id = disease_id
-                break
+    found_id = hpo.resolve_disease(dx_lower)
     if found_id is None:
         return 0
-    if found_id in hpo._disease_to_symptoms:
-        return len(hpo._disease_to_symptoms[found_id].get("present", []))
+    prof = hpo.disease_profile(found_id)
+    if prof:
+        return len(prof.get("present", []))
     return 0
 
 def substring_match(correct: str, candidate: str) -> bool:

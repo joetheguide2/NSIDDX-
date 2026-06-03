@@ -37,7 +37,8 @@ KG_PATH          = HERE / "kg.feather"
 
 class RareDiseaseScanner:
     def __init__(self):
-        self._loaded  = False
+        self._loaded   = False
+        self._full_loaded = False
 
         # Exposed for symbolic_engine.score_ddx_diseases() to consume
         # {disease_name_lower: set of PrimeKG symptom name strings}
@@ -47,39 +48,47 @@ class RareDiseaseScanner:
     # Lazy load
     # ------------------------------------------------------------------
 
-    def _load(self):
-        if self._loaded:
+    def _load(self, kg_only: bool = False):
+        # If full load already done, nothing to do
+        if self._full_loaded:
+            return
+        # If kg-only already done and that's all we need, skip
+        if kg_only and self._loaded:
             return
 
-        print("[Scanner] Loading MedEmbed model on CPU...")
-        self.model = SentenceTransformer("abhinand/MedEmbed-large-v0.1", device="cpu")
+        if not kg_only:
+            print("[Scanner] Loading MedEmbed model on CPU...")
+            self.model = SentenceTransformer("abhinand/MedEmbed-large-v0.1", device="cpu")
 
-        print("[Scanner] Loading FAISS index...")
-        self.faiss_index = faiss.read_index(str(FAISS_INDEX_PATH))
-        with open(FAISS_META_PATH, "rb") as f:
-            self.faiss_meta = pickle.load(f)
+            print("[Scanner] Loading FAISS index...")
+            self.faiss_index = faiss.read_index(str(FAISS_INDEX_PATH))
+            with open(FAISS_META_PATH, "rb") as f:
+                self.faiss_meta = pickle.load(f)
 
-        print("[Scanner] Loading RAG metadata...")
-        with open(RAG_METADATA_PATH, "rb") as f:
-            rag_data = pickle.load(f)
-        self.rag_texts    = rag_data["texts"]
-        self.rag_metadata = rag_data["metadata"]
-        self.disease_to_chunks: dict[str, list[int]] = defaultdict(list)
-        for i, meta in enumerate(self.rag_metadata):
-            disease = meta.get("disease", "").strip().lower()
-            if disease:
-                self.disease_to_chunks[disease].append(i)
+            print("[Scanner] Loading RAG metadata...")
+            with open(RAG_METADATA_PATH, "rb") as f:
+                rag_data = pickle.load(f)
+            self.rag_texts    = rag_data["texts"]
+            self.rag_metadata = rag_data["metadata"]
+            self.disease_to_chunks: dict[str, list[int]] = defaultdict(list)
+            for i, meta in enumerate(self.rag_metadata):
+                disease = meta.get("disease", "").strip().lower()
+                if disease:
+                    self.disease_to_chunks[disease].append(i)
 
-        print("[Scanner] Loading UMLS->MONDO mapping...")
-        with open(MAPPING_PATH) as f:
-            self.umls_to_mondo = json.load(f)
+            print("[Scanner] Loading UMLS->MONDO mapping...")
+            with open(MAPPING_PATH) as f:
+                self.umls_to_mondo = json.load(f)
+        else:
+            print("[Scanner] Loading kg.feather (kg-only mode)...")
 
-        print("[Scanner] Loading kg.feather...")
         self.kg = pd.read_feather(str(KG_PATH))
         self._build_pheno_parent_child()
         self._build_disease_symptoms_index()
         self._build_disease_drugs_index()
         self._loaded = True
+        if not kg_only:
+            self._full_loaded = True
         print("[Scanner] All data loaded successfully.")
 
     # ------------------------------------------------------------------

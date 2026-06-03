@@ -590,7 +590,7 @@ def cmd_score(args):
 
     print("[MONDO Scorer] Loading HPO data...")
     _ = hpo.symptom_name("HP:0000001")
-    print(f"[MONDO Scorer] Ready — {len(hpo._id_to_symptom)} symptoms, {len(hpo._synonym_to_id)} surface forms, {len(hpo._disease_to_symptoms)} diseases loaded.\n")
+    print(f"[MONDO Scorer] Ready — {len(hpo._id_to_symptom)} symptoms, {len(hpo._synonym_to_id)} surface forms, {len(hpo._profile_for_id)} disease profiles loaded.\n")
 
     current_syms = SymptomSets(
         present=state.patient_hpo_ids,
@@ -850,7 +850,7 @@ def _kg_scoring_preamble():
         return None
     try:
         from scanner import scanner
-        scanner._load()
+        scanner._load(kg_only=True)
         if not scanner._loaded:
             print("PrimeKG data not available.")
             return None
