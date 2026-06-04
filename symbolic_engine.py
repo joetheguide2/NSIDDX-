@@ -357,6 +357,66 @@ def rank_all_kg_diseases(
 
 
 # ---------------------------------------------------------------------------
+# Hybrid KG score (Inclusion + Jaccard)
+# ---------------------------------------------------------------------------
+
+def compute_kg_score(
+    patient_hpo_ids: set[str],
+    disease_kg_symptoms: set[str],
+) -> dict:
+    """
+    Hybrid Inclusion + Jaccard score for a single disease against a patient.
+
+    Used by scanner.py to score FAISS-retrieved rare-disease candidates whose
+    symptoms are stored as raw PrimeKG y_name strings. The raw strings are
+    bridged to HPO IDs via hpo.kg_symptoms_to_ids() before scoring.
+
+    Returns a dict compatible with HPOData.hybrid_score():
+        {
+            "score":              round(inclusion/2 + jaccard/2, 4),
+            "inclusion":          round(inclusion, 4),
+            "jaccard":            round(jaccard, 4),
+            "intersection_ids":   [...],
+            "intersection_names": [...],
+            "a_size":             len(patient_hpo_ids),
+            "b_size":             len(b_hpo_ids),
+        }
+    """
+    from hpo_loader import hpo
+
+    if not patient_hpo_ids or not disease_kg_symptoms:
+        return {
+            "score": 0.0, "inclusion": 0.0, "jaccard": 0.0,
+            "intersection_ids": [], "intersection_names": [],
+            "a_size": len(patient_hpo_ids), "b_size": 0,
+        }
+
+    b_hpo_ids = hpo.kg_symptoms_to_ids(list(disease_kg_symptoms))
+    if not b_hpo_ids:
+        return {
+            "score": 0.0, "inclusion": 0.0, "jaccard": 0.0,
+            "intersection_ids": [], "intersection_names": [],
+            "a_size": len(patient_hpo_ids), "b_size": 0,
+        }
+
+    intersection = patient_hpo_ids & b_hpo_ids
+    union        = patient_hpo_ids | b_hpo_ids
+    inclusion    = len(intersection) / len(patient_hpo_ids)
+    jaccard      = len(intersection) / len(union)
+    score        = round(0.5 * inclusion + 0.5 * jaccard, 4)
+
+    return {
+        "score":              score,
+        "inclusion":          round(inclusion, 4),
+        "jaccard":            round(jaccard, 4),
+        "intersection_ids":   sorted(intersection),
+        "intersection_names": [hpo.symptom_name(h) for h in sorted(intersection)],
+        "a_size":             len(patient_hpo_ids),
+        "b_size":             len(b_hpo_ids),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Fuzzy KG symptom lookup (kept, no semantic)
 # ---------------------------------------------------------------------------
 

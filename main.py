@@ -724,7 +724,7 @@ def cmd_score_rare():
 
     print("[MONDO Scorer] Loading HPO data...")
     _ = hpo.symptom_name("HP:0000001")
-    print(f"[MONDO Scorer] Ready \u2014 {len(hpo._id_to_symptom)} symptoms, {len(hpo._synonym_to_id)} surface forms, {len(hpo._disease_to_symptoms)} diseases loaded.\n")
+    print(f"[MONDO Scorer] Ready \u2014 {len(hpo._id_to_symptom)} symptoms, {len(hpo._synonym_to_id)} surface forms, {len(hpo._profile_for_id)} disease profiles loaded.\n")
 
     current_syms = SymptomSets(
         present=state.patient_hpo_ids,
@@ -1077,8 +1077,8 @@ def cmd_check(args: list[str]):
         print("SYMBOLIC SCORES:")
         if state.symbolic_scores:
             for i, ds in enumerate(state.symbolic_scores, 1):
-                print(f"  {i}. {ds.disease_name} — matrix hpo: {ds.hpo_score}, kg: {ds.kg_score}  "
-                      f"hybrid hpo: {ds.hpo_hybrid}, kg: {ds.kg_hybrid}")
+                print(f"  {i}. {ds.disease_name} — matrix mondo: {ds.mondo_score}, kg: {ds.kg_score}  "
+                      f"hybrid mondo: {ds.mondo_hybrid}, kg: {ds.kg_hybrid}")
         else:
             print("  (none — run /score)")
         print()
