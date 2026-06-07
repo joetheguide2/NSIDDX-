@@ -17,7 +17,14 @@ Usage:
 import json
 from pathlib import Path
 
+import numpy as np
+
 _DATA_DIR = Path(__file__).parent / "mondo_data_new"
+_EMB_DIR  = Path(__file__).parent / "hpo_data_final"
+
+# Shared SentenceTransformer model (lazy-loaded)
+_semantic_model: object | None = None
+_semantic_model_loaded: bool = False
 
 _EXTRA_ALIASES: dict[str, str] = {
     "muscle aches":       "HP:0003326",
@@ -202,11 +209,76 @@ class HPOData:
         )
 
     # ------------------------------------------------------------------
+    # Semantic matching (MedEmbed fallback)
+    # ------------------------------------------------------------------
+
+    def _ensure_semantic_model(self):
+        global _semantic_model, _semantic_model_loaded
+        if _semantic_model_loaded:
+            return
+        if not (_EMB_DIR / "symptom_embeddings.npy").exists():
+            _semantic_model_loaded = True
+            return
+        from sentence_transformers import SentenceTransformer
+        _semantic_model = SentenceTransformer("abhinand/MedEmbed-large-v0.1", device="cpu")
+        _semantic_model_loaded = True
+
+    def _load_embedding_set(self, stem: str) -> tuple[np.ndarray | None, list | None]:
+        npy  = _EMB_DIR / f"{stem}_embeddings.npy"
+        idx  = _EMB_DIR / f"{stem}_embedding_index.json"
+        if npy.exists() and idx.exists():
+            return np.load(npy), json.load(open(idx))
+        return None, None
+
+    def _semantic_match(self, query: str, embeddings: np.ndarray, labels: list, threshold: float = 0.7) -> str | None:
+        self._ensure_semantic_model()
+        if _semantic_model is None:
+            return None
+        q = _semantic_model.encode([query], normalize_embeddings=True)
+        sims = np.dot(embeddings, q.T).flatten()
+        best = int(np.argmax(sims))
+        if sims[best] >= threshold:
+            return labels[best][0]
+        return None
+
+    def _semantic_match_symptom(self, query: str) -> str | None:
+        emb, labels = self._load_embedding_set("symptom")
+        if emb is None:
+            return None
+        return self._semantic_match(query, emb, labels)
+
+    def _semantic_match_disease(self, query: str) -> str | None:
+        emb, labels = self._load_embedding_set("disease")
+        if emb is None:
+            return None
+        return self._semantic_match(query, emb, labels)
+
+    def _semantic_match_kg(self, query: str) -> str | None:
+        emb, labels = self._load_embedding_set("kg_disease")
+        if emb is None:
+            return None
+        return self._semantic_match(query, emb, labels)
+
+    # ------------------------------------------------------------------
     # Symptom lookups
     # ------------------------------------------------------------------
 
     def resolve_symptom(self, surface_form: str) -> str | None:
-        return self._synonym_to_id.get(surface_form.lower().strip())
+        key = surface_form.lower().strip()
+        exact = self._synonym_to_id.get(key)
+        if exact:
+            return exact
+        return self._semantic_match_symptom(key)
+
+    def resolve_symptom_with_method(self, surface_form: str) -> tuple[str | None, str | None]:
+        key = surface_form.lower().strip()
+        exact = self._synonym_to_id.get(key)
+        if exact:
+            return exact, "exact"
+        semantic = self._semantic_match_symptom(key)
+        if semantic:
+            return semantic, "semantic"
+        return None, None
 
     def resolve_symptom_from_kg(self, kg_name: str) -> str | None:
         return self._name_to_hpo_id.get(kg_name.lower().strip())
@@ -284,12 +356,13 @@ class HPOData:
 
         Resolution hierarchy:
           1. Exact match
-          2. Forward substring (key in DB name) with profile
-          3. Reverse substring (DB name in key) with profile
-          4. Token overlap (>=2 shared tokens) with profile
-          5. Forward substring without profile
-          6. Reverse substring without profile
-          7. Token overlap without profile
+          2. Semantic match (MedEmbed, >= 0.7 threshold)
+          3. Forward substring (key in DB name) with profile
+          4. Reverse substring (DB name in key) with profile
+          5. Token overlap (>=2 shared tokens) with profile
+          6. Forward substring without profile
+          7. Reverse substring without profile
+          8. Token overlap without profile
           Tiebreaker within each layer: longest disease name wins.
         """
         key = name.lower().strip()
@@ -300,7 +373,12 @@ class HPOData:
         if exact:
             return exact
 
-        # 2-7: Substring + token overlap
+        # 2. Semantic match
+        semantic = self._semantic_match_disease(key)
+        if semantic:
+            return semantic
+
+        # 3-8: Substring + token overlap
         sub_forward = self._collect_forward_substring_candidates(key)
         sub_reverse = self._collect_reverse_substring_candidates(key)
         token = self._collect_token_candidates(key_tokens)
@@ -318,12 +396,47 @@ class HPOData:
 
         return None
 
+    def resolve_disease_with_method(self, name: str) -> tuple[str | None, str | None]:
+        key = name.lower().strip()
+        key_tokens = set(key.split())
+
+        exact = self._name_to_id.get(key)
+        if exact:
+            return exact, "exact"
+
+        semantic = self._semantic_match_disease(key)
+        if semantic:
+            return semantic, "semantic"
+
+        sub_forward = self._collect_forward_substring_candidates(key)
+        sub_reverse = self._collect_reverse_substring_candidates(key)
+        token = self._collect_token_candidates(key_tokens)
+
+        for layer, method in [(sub_forward, "substring"), (sub_reverse, "substring"), (token, "token")]:
+            with_profile = [(d, n) for d, n in layer if self._has_profile(d)]
+            result = self._pick_best(with_profile)
+            if result:
+                return result, method
+
+        for layer, method in [(sub_forward, "substring"), (sub_reverse, "substring"), (token, "token")]:
+            result = self._pick_best(layer)
+            if result:
+                return result, method
+
+        return None, None
+
     def resolve_disease_kg(self, name: str) -> str | None:
         if not self._kg_disease_to_id:
             return None
         key = name.lower().strip()
+        # 1. Exact match
         if key in self._kg_disease_to_id:
             return self._kg_disease_to_id[key]
+        # 2. Semantic match (against all scorable KG x_ids)
+        semantic = self._semantic_match_kg(key)
+        if semantic:
+            return semantic
+        # 3-4. Substring fallbacks
         candidates = []
         for kg_name, xid in self._kg_disease_to_id.items():
             if key in kg_name:

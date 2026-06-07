@@ -11,7 +11,9 @@ from pathlib import Path
 import medspacy
 from medspacy.ner import TargetRule
 import pandas as pd
-from hpo_loader import HPO_NON_PHENOTYPE_IDS
+from hpo_loader import HPO_NON_PHENOTYPE_IDS, HPOData
+
+hpo = HPOData()
 
 HERE = Path(__file__).parent
 HPO_DIR = HERE / "hpo_data_final"
@@ -72,11 +74,16 @@ class ClinicalExtractionPipeline:
         clean_text = text.lower().strip()
         if category == "SYMPTOM":
             hid = self.synonym_to_hpo.get(clean_text, None)
+            if hid is None:
+                hid = hpo.resolve_symptom(clean_text)
             if hid and hid in HPO_NON_PHENOTYPE_IDS:
                 return None
             return hid
         elif category == "DISEASE":
-            return self.disease_to_id.get(clean_text, None)
+            hid = self.disease_to_id.get(clean_text, None)
+            if hid is None:
+                hid = hpo.resolve_disease(clean_text)
+            return hid
         return None
 
     def _query_primekg_relations(self, source_id: str, target_id: str) -> str:

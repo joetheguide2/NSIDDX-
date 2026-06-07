@@ -8,6 +8,7 @@ Runs two independent scoring pipelines:
 
 Usage:
     uv run python evaluate.py test-00000-of-00001.parquet
+    uv run python evaluate.py test.parquet my_results   # custom output name
 """
 
 import json
@@ -19,6 +20,7 @@ import time
 import csv
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from main import (state, cmd_ddx, cmd_extract_graph, cmd_score,
@@ -60,10 +62,24 @@ def match_token(result, correct):
     return overlap / max(len(tokens_a), len(tokens_b)) >= 0.5
 
 
+_SEM_MODEL = None
+
+def match_semantic(result, correct):
+    global _SEM_MODEL
+    if _SEM_MODEL is None:
+        from sentence_transformers import SentenceTransformer
+        _SEM_MODEL = SentenceTransformer("abhinand/MedEmbed-large-v0.1", device="cpu")
+    emb = _SEM_MODEL.encode([result, correct], normalize_embeddings=True)
+    sim = float(np.dot(emb[0], emb[1]))
+    return sim >= 0.7
+
+
+MATCH_METHODS = ("exact", "substring", "token", "semantic")
 MATCH_FUNCS = {
     "exact": match_exact,
     "substring": match_substring,
     "token": match_token,
+    "semantic": match_semantic,
 }
 
 
@@ -344,7 +360,8 @@ def main():
 
     warmup()
 
-    output_path = Path("evaluate_results.csv")
+    output_stem = sys.argv[2] if len(sys.argv) > 2 else "evaluate_results"
+    output_path = Path(f"{output_stem}.csv")
     total = len(df)
     completed_indices = set()
     csv_fieldnames = None

@@ -98,34 +98,35 @@ Never recommend treatments or tests.
 """)
 
 STRUCTURE_SUMMARIZE_PROMPT = """You are an advanced clinical translation engine.
-Process the chat transcript and extract all clinical findings using standard medical terminology (e.g. "dyspnea" not "shortness of breath", "syncope" not "fainting", "cephalgia" not "headache"). Output EXACTLY this template format. Each symptom on its own line. Never combine multiple symptoms on one line.
+Process the chat transcript and extract all clinical findings using standard medical terminology (e.g. "dyspnea" not "shortness of breath", "syncope" not "fainting", "cephalgia" not "headache"). Output EXACTLY the numbered-list template below. Each symptom on its own line. Never combine multiple symptoms on one line.
+
+CRITICAL: Only list symptoms that the patient explicitly reported or explicitly denied.
+Do NOT infer, assume, or fabricate symptoms. If a symptom was never mentioned, do not list it.
+
+Format:
+- Number present symptoms starting at 1 (one number per line).
+- Use "DENIED:" (uppercase with colon) for symptoms the patient explicitly denied.
+- Family history: <Relative> -> 1. <condition> for present, <Relative> -> DENIED: <condition> for denied.
 
 Example output:
 ### Presenting Symptoms
-Presence of: fever
-Presence of: dyspnea
-Denies: chest pain
-Denies: cough
+1. fever
+2. dyspnea
+3. productive cough with green sputum
+4. pleuritic chest pain
+DENIED: hemoptysis
+DENIED: night sweats
+DENIED: weight loss
 
 ### Past Medical History
-Presence of: hypertension
-Denies: diabetes mellitus
+1. hypertension
+2. type 2 diabetes mellitus
+DENIED: coronary artery disease
+DENIED: asthma
 
 ### Family History
-father -> Presence of: coronary artery disease
-mother -> Denies: cancer
-
-### Presenting Symptoms
-Presence of: <symptom name>
-Denies: <symptom name>
-
-### Past Medical History
-Presence of: <disease name>
-Denies: <disease name>
-
-### Family History
-<Relative> -> Presence of: <disease name>
-<Relative> -> Denies: <disease name>
+father -> 1. coronary artery disease
+mother -> DENIED: breast cancer
 
 Do not include any greeting or conversational filler text."""
 # ---------------------------------------------------------------------------
@@ -274,7 +275,6 @@ def show_help():
       /emergency <description>     Emergency protocol
       /exit                        Exit
     """))
-from symptom_extractor import advanced_extractor
 from graph_engine import graph_engine
 
 # Ensure backward-compat fields exist on state
@@ -295,35 +295,269 @@ def _sync_payload_to_symptoms():
     state.absent_symptoms = [s["name"] for s in p["absent"]]
     state.absent_hpo_ids = {s["id"] for s in p["absent"] if s.get("id")}
 
+
+SECTION_RE = re.compile(r'^###\s+(.+)')
+ITEM_RE = re.compile(r'^\d+\.\s*(.+)')
+DENIED_RE = re.compile(r'^DENIED:\s*(.+)', re.IGNORECASE)
+FH_RE = re.compile(r'^(.+?)\s*->\s*(.+)$')
+
+def _parse_extract_response(text: str) -> dict:
+    payload = {
+        "presenting_symptoms": {"present": [], "absent": []},
+        "past_medical_history": {"present": [], "absent": []},
+        "family_history": [],
+    }
+    current_section = None
+
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+
+        m = SECTION_RE.match(line)
+        if m:
+            sec = m.group(1).lower()
+            if "presenting" in sec:
+                current_section = "symptoms"
+            elif "past medical" in sec:
+                current_section = "pmh"
+            elif "family" in sec:
+                current_section = "fhx"
+            else:
+                current_section = None
+            continue
+
+        if current_section == "fhx":
+            fm = FH_RE.match(line)
+            if fm:
+                relative = fm.group(1).strip()
+                condition = fm.group(2).strip()
+                dm = DENIED_RE.match(condition)
+                if dm:
+                    payload["family_history"].append({
+                        "relative": relative, "name": dm.group(1).strip(), "status": "absent"
+                    })
+                else:
+                    im = ITEM_RE.match(condition)
+                    if im:
+                        payload["family_history"].append({
+                            "relative": relative, "name": im.group(1).strip(), "status": "present"
+                        })
+            continue
+
+        if current_section in ("symptoms", "pmh"):
+            target = "presenting_symptoms" if current_section == "symptoms" else "past_medical_history"
+            dm = DENIED_RE.match(line)
+            if dm:
+                payload[target]["absent"].append(dm.group(1).strip())
+                continue
+            im = ITEM_RE.match(line)
+            if im:
+                payload[target]["present"].append(im.group(1).strip())
+                continue
+
+    return payload
+
+
+def _resolve_entry(name: str, category: str, symptom_dict: dict, disease_dict: dict) -> tuple[str | None, str]:
+    clean = name.lower().strip()
+    if category == "symptom":
+        med_id = symptom_dict.get(clean)
+        if med_id:
+            return med_id, "medspacy"
+        from hpo_loader import hpo
+        sid, method = hpo.resolve_symptom_with_method(clean)
+        if sid:
+            return sid, method
+    else:
+        med_id = disease_dict.get(clean)
+        if med_id:
+            return med_id, "medspacy"
+        from hpo_loader import hpo
+        did, method = hpo.resolve_disease_with_method(clean)
+        if did:
+            return did, method
+    return None, "unresolved"
+
+
+def _dedup_payload(payload: dict) -> dict:
+    present_by_id: dict[str, str] = {}
+    absent_by_id: dict[str, str] = {}
+
+    for bucket_name in ("presenting_symptoms", "past_medical_history"):
+        for item in payload[bucket_name]["present"]:
+            iid = item["id"]
+            if iid and iid not in absent_by_id:
+                present_by_id[iid] = item["name"]
+        for item in payload[bucket_name]["absent"]:
+            iid = item["id"]
+            if iid:
+                absent_by_id[iid] = item["name"]
+                present_by_id.pop(iid, None)
+
+    from hpo_loader import hpo
+    deduped = {
+        "presenting_symptoms": {"present": [], "absent": []},
+        "past_medical_history": {"present": [], "absent": []},
+        "family_history": payload.get("family_history", []),
+    }
+
+    for iid, name in present_by_id.items():
+        canonical = hpo.symptom_name(iid) if iid.startswith("HP:") else (hpo.disease_name(iid) if iid.startswith(("MONDO:", "OMIM:", "ORPHA:")) else name)
+        bucket = "presenting_symptoms" if iid.startswith("HP:") else "past_medical_history"
+        deduped[bucket]["present"].append({"id": iid, "name": canonical or name})
+
+    for iid, name in absent_by_id.items():
+        canonical = hpo.symptom_name(iid) if iid.startswith("HP:") else (hpo.disease_name(iid) if iid.startswith(("MONDO:", "OMIM:", "ORPHA:")) else name)
+        bucket = "presenting_symptoms" if iid.startswith("HP:") else "past_medical_history"
+        deduped[bucket]["absent"].append({"id": iid, "name": canonical or name})
+
+    return deduped
+
+
+
 def cmd_extract_graph(args):
-    """Executes structural extraction using MedSpacy while maintaining backwards-compatible HPO IDs and display names."""
+    """Extract structured clinical data from chat transcript with MedSpacy + semantic resolution."""
     transcript = "\n".join([f"{m['role']}: {m['content']}" for m in state.chat_history])
     if not transcript.strip():
         print("Chat transcript is empty. Please talk to the assistant first.")
         return
 
-    print("\n[Running advanced clinical structured summary...]")
+    print("\n[Running clinical structured summary...]")
     try:
         structured_markdown = chat([
             {"role": "system", "content": STRUCTURE_SUMMARIZE_PROMPT},
             {"role": "user", "content": f"Analyze this conversation history:\n{transcript}"}
         ])
 
-        state.active_payload = advanced_extractor.extract_clinical_payload(structured_markdown)
+        print("\n=== LLM Structured Summary ===")
+        print(structured_markdown)
+
+        # 1. Parse raw entries from LLM output
+        raw = _parse_extract_response(structured_markdown)
+
+        # 2. Resolve each entry (MedSpacy dict lookup + semantic fallback)
+        from symptom_extractor import advanced_extractor as _ext
+        synonym_dict = _ext.synonym_to_hpo
+        disease_dict = _ext.disease_to_id
+
+        resolved = {
+            "presenting_symptoms": {"present": [], "absent": []},
+            "past_medical_history": {"present": [], "absent": []},
+            "family_history": [],
+        }
+
+        def _resolve_list(names, cat):
+            results = []
+            for name in names:
+                iid, method = _resolve_entry(name, cat, synonym_dict, disease_dict)
+                results.append({"id": iid, "name": name, "_method": method})
+            return results
+
+        resolved["presenting_symptoms"]["present"] = _resolve_list(
+            raw["presenting_symptoms"]["present"], "symptom")
+        resolved["presenting_symptoms"]["absent"] = _resolve_list(
+            raw["presenting_symptoms"]["absent"], "symptom")
+        resolved["past_medical_history"]["present"] = _resolve_list(
+            raw["past_medical_history"]["present"], "disease")
+        resolved["past_medical_history"]["absent"] = _resolve_list(
+            raw["past_medical_history"]["absent"], "disease")
+
+        for fh_entry in raw["family_history"]:
+            iid, method = _resolve_entry(fh_entry["name"], "disease", synonym_dict, disease_dict)
+            resolved["family_history"].append({
+                "relative": fh_entry["relative"],
+                "id": iid,
+                "name": fh_entry["name"],
+                "status": fh_entry["status"],
+                "_method": method,
+            })
+
+        # 3. Strip method tags for the clean payload
+        clean_payload = {
+            "presenting_symptoms": {"present": [], "absent": []},
+            "past_medical_history": {"present": [], "absent": []},
+            "family_history": [],
+        }
+        for entry in resolved["presenting_symptoms"]["present"]:
+            if entry["id"]:
+                clean_payload["presenting_symptoms"]["present"].append(
+                    {"id": entry["id"], "name": entry["name"]})
+        for entry in resolved["presenting_symptoms"]["absent"]:
+            if entry["id"]:
+                clean_payload["presenting_symptoms"]["absent"].append(
+                    {"id": entry["id"], "name": entry["name"]})
+        for entry in resolved["past_medical_history"]["present"]:
+            if entry["id"]:
+                clean_payload["past_medical_history"]["present"].append(
+                    {"id": entry["id"], "name": entry["name"]})
+        for entry in resolved["past_medical_history"]["absent"]:
+            if entry["id"]:
+                clean_payload["past_medical_history"]["absent"].append(
+                    {"id": entry["id"], "name": entry["name"]})
+        for entry in resolved["family_history"]:
+            if entry.get("id"):
+                clean_payload["family_history"].append({
+                    "relative": entry["relative"],
+                    "id": entry["id"],
+                    "name": entry["name"],
+                    "status": entry["status"],
+                })
+
+        # 4. Dedup by HPO ID (absent trumps present)
+        state.active_payload = _dedup_payload(clean_payload)
+
+        # 5. Also run MedSpacy pipeline for PrimeKG edges
+        _ext = None
+        try:
+            from symptom_extractor import advanced_extractor as _ext
+            medspacy_payload = _ext.extract_clinical_payload(structured_markdown)
+            state.active_payload["primekg_resolved_edges"] = medspacy_payload.get("primekg_resolved_edges", [])
+        except Exception:
+            state.active_payload["primekg_resolved_edges"] = []
+
         _sync_payload_to_symptoms()
 
-        print("\n--- EXTRACTED MAPPED ENTITIES ---")
-        print(f"Present Phenotypes: {len(state.patient_hpo_ids)}")
-        print(f"Absent Phenotypes: {len(state.absent_hpo_ids)}")
-        print(f"Family Records Found: {len(state.active_payload['family_history'])}")
+        # 6. Print the resolved table with methods
+        from hpo_loader import hpo as _hpo
+        print("\n=== Resolved Symptoms ===")
+        for section_label, bucket_key, cat in [
+            ("PRESENT", ("presenting_symptoms", "present"), "symptom"),
+            ("ABSENT", ("presenting_symptoms", "absent"), "symptom"),
+            ("PMH PRESENT", ("past_medical_history", "present"), "disease"),
+            ("PMH ABSENT", ("past_medical_history", "absent"), "disease"),
+        ]:
+            items = raw[bucket_key[0]][bucket_key[1]]
+            if not items:
+                continue
+            print(f"\n  {section_label} ({len(items)}):")
+            res_map = {}
+            for r in resolved[bucket_key[0]][bucket_key[1]]:
+                res_map[r["name"].lower()] = r
+            for name in items:
+                r = res_map.get(name.lower().strip(), {})
+                iid = r.get("id")
+                tag = r.get("_method", "unknown")
+                if iid:
+                    canonical = _hpo.symptom_name(iid) if iid.startswith("HP:") else _hpo.disease_name(iid)
+                    print(f"    ✓ {name:<40} → {iid}  — {canonical}  ({tag})")
+                else:
+                    print(f"    ? {name:<40} → UNRESOLVED")
 
-        print(f"\nPresent symptoms ({len(state.patient_hpo_ids)} total HPO IDs):")
-        for s in sorted(state.active_payload["presenting_symptoms"]["present"], key=lambda x: x["name"]):
-            print(f"  {s['id']}  {s['name']}")
+        fh_items = resolved.get("family_history", [])
+        if fh_items:
+            print(f"\n  FAMILY HISTORY ({len(fh_items)}):")
+            for r in fh_items:
+                iid = r.get("id")
+                tag = r.get("_method", "unknown")
+                status = "✓" if iid else "?"
+                canonical = _hpo.disease_name(iid) if iid else ""
+                if canonical:
+                    print(f"    {status} {r['relative']}: {r['name']:<30} → {iid}  — {canonical}  ({tag})")
+                else:
+                    print(f"    {status} {r['relative']}: {r['name']:<30} → {iid or 'UNRESOLVED'}  ({tag})")
 
-        print(f"\nAbsent symptoms ({len(state.absent_hpo_ids)} total HPO IDs):")
-        for s in sorted(state.active_payload["presenting_symptoms"]["absent"], key=lambda x: x["name"]):
-            print(f"  {s['id']}  ¬{s['name']}")
+        print()
 
     except Exception as e:
         print(f"Extraction failed: {e}")
@@ -661,7 +895,7 @@ def cmd_llm_fol(args):
 
 
 def cmd_extract_fol(args):
-    """Extract symptoms via MedSpacy + LLM, parse diseases from DDx, print FOL per disease."""
+    """Extract symptoms via LLM, parse diseases from DDx, print FOL per disease."""
     transcript = "\n".join([f"{m['role']}: {m['content']}" for m in state.chat_history])
     if not transcript.strip():
         print("Chat transcript is empty. Please talk to the assistant first.")
@@ -671,19 +905,29 @@ def cmd_extract_fol(args):
         return
 
     from llm_client import chat
-    from symptom_extractor import advanced_extractor
     from symbolic_engine import compile_fol_string
 
-    # 1. Extract symptoms via existing pipeline
+    # 1. Extract symptoms via new pipeline
     print("\n[Extracting symptoms...]")
     try:
         structured_md = chat([
             {"role": "system", "content": STRUCTURE_SUMMARIZE_PROMPT},
             {"role": "user", "content": f"Analyze this conversation history:\n{transcript}"}
         ])
-        payload = advanced_extractor.extract_clinical_payload(structured_md)
-        present_ids = {s["id"] for s in payload["presenting_symptoms"]["present"]}
-        absent_ids = {s["id"] for s in payload["presenting_symptoms"]["absent"]}
+        raw = _parse_extract_response(structured_md)
+        from symptom_extractor import advanced_extractor as _ext
+        synonym_dict = _ext.synonym_to_hpo
+        disease_dict = _ext.disease_to_id
+        present_ids = set()
+        absent_ids = set()
+        for name in raw["presenting_symptoms"]["present"]:
+            iid, _ = _resolve_entry(name, "symptom", synonym_dict, disease_dict)
+            if iid:
+                present_ids.add(iid)
+        for name in raw["presenting_symptoms"]["absent"]:
+            iid, _ = _resolve_entry(name, "symptom", synonym_dict, disease_dict)
+            if iid:
+                absent_ids.add(iid)
     except Exception as e:
         print(f"Extraction failed: {e}")
         return
