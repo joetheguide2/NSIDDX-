@@ -68,7 +68,7 @@ def match_semantic(result, correct):
     global _SEM_MODEL
     if _SEM_MODEL is None:
         from sentence_transformers import SentenceTransformer
-        _SEM_MODEL = SentenceTransformer("abhinand/MedEmbed-large-v0.1", device="cpu")
+        _SEM_MODEL = SentenceTransformer("abhinand/MedEmbed-large-v0.1", device="cpu", local_files_only=True)
     emb = _SEM_MODEL.encode([result, correct], normalize_embeddings=True)
     sim = float(np.dot(emb[0], emb[1]))
     return sim >= 0.7

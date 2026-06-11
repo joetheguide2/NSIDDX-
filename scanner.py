@@ -58,7 +58,7 @@ class RareDiseaseScanner:
 
         if not kg_only:
             print("[Scanner] Loading MedEmbed model on CPU...")
-            self.model = SentenceTransformer("abhinand/MedEmbed-large-v0.1", device="cpu")
+            self.model = SentenceTransformer("abhinand/MedEmbed-large-v0.1", device="cpu", local_files_only=True)
 
             print("[Scanner] Loading FAISS index...")
             self.faiss_index = faiss.read_index(str(FAISS_INDEX_PATH))

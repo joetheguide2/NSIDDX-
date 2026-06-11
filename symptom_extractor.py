@@ -7,7 +7,9 @@ co-occurrences using an on-disk PrimeKG feather dataset.
 
 import json
 import re
+import logging
 from pathlib import Path
+
 import medspacy
 from medspacy.ner import TargetRule
 import pandas as pd

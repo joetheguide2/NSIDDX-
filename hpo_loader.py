@@ -208,6 +208,9 @@ class HPOData:
             f"{token_count:,} token keys"
         )
 
+        # Eagerly load MedEmbed model while HF Hub client is alive
+        self._ensure_semantic_model()
+
     # ------------------------------------------------------------------
     # Semantic matching (MedEmbed fallback)
     # ------------------------------------------------------------------
@@ -219,8 +222,11 @@ class HPOData:
         if not (_EMB_DIR / "symptom_embeddings.npy").exists():
             _semantic_model_loaded = True
             return
-        from sentence_transformers import SentenceTransformer
-        _semantic_model = SentenceTransformer("abhinand/MedEmbed-large-v0.1", device="cpu")
+        try:
+            from sentence_transformers import SentenceTransformer
+            _semantic_model = SentenceTransformer("abhinand/MedEmbed-large-v0.1", device="cpu", local_files_only=True)
+        except Exception:
+            pass
         _semantic_model_loaded = True
 
     def _load_embedding_set(self, stem: str) -> tuple[np.ndarray | None, list | None]:
