@@ -5,7 +5,7 @@ against the current patient symptom set, rather than just the handful
 parsed from the LLM-generated DDx.
 
 The scoring math is identical to the per-disease scoring described in
-[scoring_mechanisms.md](scoring_mechanisms.md).  What differs is the
+[scoring.md](scoring.md).  What differs is the
 *display* — these commands surface the top 5 results ranked by a single
 metric, letting you spot unexpected candidates the LLM may have missed.
 

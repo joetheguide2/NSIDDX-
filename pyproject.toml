@@ -1,7 +1,8 @@
 [project]
-name = "cli-ddx-tool"
-version = "1.0.0"
-description = "Standalone CLI for clinical differential diagnosis with rare disease scanning"
+name = "nsiddx"
+version = "2.0.0"
+description = "Neuro-symbolic, practitioner-first differential diagnosis (NSIDDx)"
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "httpx",
@@ -10,8 +11,26 @@ dependencies = [
     "pandas",
     "pyarrow",
     "numpy",
+    "networkx",
     "langchain-community>=0.4.2",
     "spacy>=3.8.14",
     "medspacy>=1.3.1",
     "matplotlib>=3.10.9",
 ]
+
+[project.optional-dependencies]
+analysis = ["scipy>=1.11"]
+
+[project.urls]
+Repository = "https://github.com/joetheguide2/NSIDDX-"
+Paper = "https://arxiv.org/abs/2609.00256"
+
+[project.scripts]
+nsiddx = "nsiddx.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["nsiddx"]

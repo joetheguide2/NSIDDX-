@@ -1,9 +1,34 @@
-MONDO_data
-__pycache__
-kg.feather
-shareable
-nsiddx_research_proposal.csv
-hpo_data
-hpo_data_final
-*.pdf
-*.zip
+# Python
+dist/
+build/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# User-supplied / generated data — never commit (see data/README.md)
+data/raw/
+data/hpo_data_final/
+data/kg.feather
+data/shareable/
+data/mondo/*.json
+data/mondo/*.npy
+data/cache/*.json
+data/mappings/*.json
+eval/paper/cohorts/*.parquet
+eval/paper/runs/*.csv
+eval/old_runs/**/*.csv
+eval/old_runs/**/*.parquet
+eval/analysis/*.csv
+eval/case_study/*.png
+eval/case_study/*/
+
+# Evaluation scratch output
+eval/**/*.tmp
+eval/**/*.log
+
+# OS / editor
+.DS_Store
+*.swp

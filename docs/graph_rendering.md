@@ -51,7 +51,7 @@ Where `symptom_count` is how many diseases in PrimeKG share that symptom.
 ## Rendering Pipeline
 
 ```
-cmd_graph() in main.py
+cmd_graph() in `nsiddx/cli.py`
     │
     ├── graph_engine.generate_mermaid(payload, candidates)
     │       │
@@ -86,7 +86,7 @@ When you run `/graph`, the output shows:
 
 ## Data Sources
 
-- **PrimeKG** (`kg.feather`): `disease_phenotype_positive` and
+- **PrimeKG** (`data/kg.feather`): `disease_phenotype_positive` and
   `phenotype_phenotype` relations
 - **Patient payload**: from `cmd_extract_graph` (MedSpacy + LLM)
 - **Candidate diseases**: from the last `/score` or `/score_rare` run
